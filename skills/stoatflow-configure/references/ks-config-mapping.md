@@ -42,8 +42,9 @@ StoatFlow keeps a **typed** config model (`StreamsConfig` data class + `Builder`
   group protocol and StoatFlow is a classic consumer group. It WARNs once and is dropped (never forwarded, never
   throws under strict). The same topology description is a pull from `GET /topology/ks` (KSC-113).
 - **The three KIP-892 keys** (KS 4.4): `statestore.uncommitted.max.bytes` maps to `stateStoreUncommittedMaxBytes`
-  (YAML `stoatflow.state.uncommitted-max-bytes`), honoured as given — the default stays 256 MiB (KS: 64 MiB), the
-  budget is application-wide, under exactly-once it also counts the output held back during a commit, and `-1` (KS
+  (YAML `stoatflow.state.uncommitted-max-bytes`), honoured as given — unset, it is derived from the heap (a quarter
+  of the heap ceiling, 16–256 MiB, so a heap ≥ 1 GiB gets 256 MiB; KS: a fixed 64 MiB), the budget is
+  application-wide, under exactly-once it also counts the output held back during a commit, and `-1` (KS
   "disable") is refused because the budget also caps the epoch size (KSC-105).
   `default.interactive.query.isolation.level` maps to `interactiveQueryIsolationLevel` (YAML
   `stoatflow.state.interactive-query-isolation-level`; `READ_UNCOMMITTED` default or `READ_COMMITTED`, case-insensitive;

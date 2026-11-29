@@ -16,8 +16,8 @@ thread-safe** — one instance per test.
 Bundled config: `TopologyTestDriver.STRING_CONFIG` (String default serdes). Without a config the driver uses
 ByteArray default serdes (production's defaults). Every `TopologyTestDriver` path's default `application.id` is
 `test-app` (Kafka Streams' driver: a random dummy id) — set `application.id` to pick your own, and do in tests that
-share a mock schema registry scope. `StoatFlowTestDriver` takes the id from `application.yaml`, and with none on the
-classpath uses `stoatflow-test`.
+share a mock schema registry scope. `StoatFlowTestDriver` takes the id from the application's configuration (`stoatflow.application-id`, or
+`STOATFLOW_APPLICATION_ID`), and with none set uses `stoatflow-test` — for a `Configuration` a test passes too.
 
 ## Topics
 
@@ -102,7 +102,10 @@ The driver applies the sampled timer lane-affinity check to **every** piped reco
 not re-keyed before the processor, serializable by the timer key serde) — the engine samples. Both checks compare
 LANES over the processor's sub-topology lane count (`numberOfLanes`, else `num.stream.threads`, else a fixed
 reference count of **16** — never the host's cores, so the verdict is the same on every machine), although the
-driver runs every key on one lane; set `num.stream.threads` to the production value to judge over exactly that. A
+driver runs every key on one lane; a processor in a table-table join's merge chain is judged over that chain's count
+(the largest `numberOfLanes` the join's inputs set, else twice the base, as production runs it given the cores — on a
+host with fewer cores production runs fewer lanes, so the driver can report a split that host never shows); set
+`num.stream.threads` to the production value to judge over exactly that. A
 `repartition()` partitioner is applied per record, as in the engine (a record it lanes itself is not checked;
 `Optional.empty()` is; an empty set drops it). The sampled verdict follows
 `timer.lane-affinity.sampled-check`: `warn` by default (logged, NOT thrown) — set `error` so a wrong

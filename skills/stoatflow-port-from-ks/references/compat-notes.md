@@ -35,7 +35,7 @@ regressing working code.
   join reads it across lanes under `exactly_once` (a PK, FK, re-keyed stream–table or stream–GlobalKTable join), which
   is refused (KSC-126).
 - **KIP-892 (KS 4.4) keys and reads** — `statestore.uncommitted.max.bytes` sets the uncommitted-state budget as given
-  (default stays 256 MiB vs KS 64 MiB, application-wide, under exactly-once also counting the output held back during a
+  (unset, derived from the heap — a quarter of it, 16–256 MiB — vs KS's fixed 64 MiB; application-wide, under exactly-once also counting the output held back during a
   commit; a non-positive value — KS's `-1`/disable, or `0` — is refused at startup — KSC-105);
   `default.interactive.query.isolation.level` sets the IQ level; `enable.transactional.statestores` is accepted and
   ignored (`false` WARNs, KSC-104). `readOnly(IsolationLevel)` / `approximateNumUncommittedBytes()` are the KS 4.4

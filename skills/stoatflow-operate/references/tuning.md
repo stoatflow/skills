@@ -1,7 +1,10 @@
 # Tuning levers
 
-Most of StoatFlow self-tunes; touch these when a symptom demands it. Every key also has a
-`STOATFLOW__<SECTION>__<KEY>` env override (double underscore between path segments).
+Most of StoatFlow self-tunes; touch these when a symptom demands it. Every key can also be set by an environment
+variable — its YAML path with every `.` and `-` as `_`, upper-cased (`stoatflow.lanes.count` →
+`STOATFLOW_LANES_COUNT`, `stoatflow.commit-barrier.min-interval-ms` → `STOATFLOW_COMMIT_BARRIER_MIN_INTERVAL_MS`,
+producer `linger.ms` → `STOATFLOW_KAFKA_PRODUCER_LINGER_MS`) — or a `-D` system property with the path as written
+(`-Dstoatflow.lanes.count=8`).
 
 ## Goal recipes
 
@@ -20,12 +23,17 @@ recipes go in the `kafka.producer` map (`linger.ms: 50`, `compression.type: lz4`
 | Resource saver, small pod, stateless | `lanes.count: 1` | −3…−34 % CPU; P99 doubles near one lane's capacity |
 | Blocking I/O in user code | many lanes + `lanes.thread-type: VIRTUAL` (engine-wide) | throughput ≈ lanes ÷ call latency |
 | At-least-once, stateless | `processing.dispatch-mode: DIRECT`, `processing.direct-dispatch-threads: 2` — **experimental**; `AUTO` picks it for an eligible topology | 0.80 vs 1.06 cores on LANE at 7,000 msg/s; refused under EOS |
-| Large state, RocksDB-heavy | `rocks-db.preset: HIGH_PERFORMANCE` | −17 % CPU on the join chain, +0.7 GB — give the pod the memory (the off-heap reservation does not grow with the preset) |
+| Large state, RocksDB-heavy | a larger block cache: memory profile `state-heavy` (env `STOATFLOW_MEMORY_PROFILE`, or the build's `memoryProfile`) or a larger container limit — check the `block-cache` verdict first | a 4× larger cache measured −17 % CPU on the join chain at the same latency, the cache full at both sizes |
+| Resource saver, small low-rate app | memory profile `lean` in a small pod — 256 MiB stateless / 512 MiB stateful (a few stores) on the JVM — or the native image at 128 / 256 MiB (see Small pods) | at ~50 records/s: JVM 160–215 MiB resident, native 16–55 MiB; higher rates not measured at these sizes |
 
 ## Lanes (parallelism)
 
 `stoatflow.lanes.count` — default `max(2, CPU cores / 4)` per sub-topology (2 up to 11 cores, 3 at 12, 4 at
-16); `stoatflow.lanes.thread-type` — default `PLATFORM`. Two lanes measured the cheapest from 1.5 to 8 cores.
+16); a table-table join's merge chain gets twice the count, at most the cores and never fewer (it decides every result
+of the join, which its two input sides once shared — the startup `Record lanes:` line lists them), unless an input of
+the join sets its own count with `withNumberOfLanes` (`Consumed`, `Grouped`, `Repartitioned`): then the merge chain
+takes the largest such count, as set;
+`stoatflow.lanes.thread-type` — default `PLATFORM`. Two lanes measured the cheapest from 1.5 to 8 cores.
 Raise the count toward the cores when a CPU-bound stateful sub-topology lags while the CPU is idle; for
 **I/O-bound** work (blocking calls) go **4×–8× cores with `thread-type: VIRTUAL`**. The thread type is
 engine-wide; punctuation lanes are always virtual; a sub-topology with more `PLATFORM` lanes than cores logs a
@@ -54,36 +62,210 @@ Epoch size (`commit-barrier.max-epoch-records`, default no cap) normally stays u
 
 ## Memory & uncommitted state
 
-- `stoatflow.state.uncommitted-max-bytes` — default 256 MiB. A backstop: exceeding it fires an early
-  `MEMORY_PRESSURE` commit barrier. **Lower it if you see OOMKills.** Rough container budget, never benchmarked:
-  4 GiB → ~1 GiB, 8 GiB → 1–2 GiB, 16 GiB → 2–4 GiB — raise it only while `MEMORY_PRESSURE` barriers end most
-  epochs and the heap has room. Timer writes count toward it too, on every timer backend,
+- `stoatflow.state.uncommitted-max-bytes` — default unset: derived from the heap, a quarter of the heap ceiling, at
+  least 16 MiB and at most 256 MiB (every heap ≥ 1 GiB gets 256 MiB; an explicit value — YAML, KS's
+  `statestore.uncommitted.max.bytes`, the builder — always wins). A backstop: exceeding it fires an early
+  `MEMORY_PRESSURE` commit barrier. **Lower it if you see OOMKills.** It counts twice: held on the heap, and reserved
+  again beside RocksDB's block cache for the commit's native write batch (the plan's epoch-batch term). Defaults with
+  the `balanced` profile: 1 GiB container (512 MiB heap) → 128 MiB, 2 GiB (819) → ~205 MiB, 4 GiB (1434) and up →
+  256 MiB; `lean` 256 MiB (64 MiB heap) → 16 MiB, 512 MiB (128) → 32 MiB. Starting points for raising it, never
+  benchmarked: 8 GiB (2048 MiB heap) → 256–512 MiB, 16 GiB (3277 MiB) → 512 MiB–1 GiB — raise it only while
+  `MEMORY_PRESSURE` barriers end most epochs and the heap has room (`heap-heavy` or `STOATFLOW_HEAP_MB` for more heap;
+  the engine WARNs when the heap ceiling is below the cap + 48 MiB — with the derived default only a stateful app on a
+  heap below 64 MiB, so in practice an explicit cap too large for the heap). Timer writes count toward it too, on every timer backend,
   so a topology that registers many timers per record can fire these barriers even with no other state store.
   Under exactly-once the output held back while a commit runs counts too (a thread past the barrier keeps the next
   epoch's records until that commit is done), so high fan-out with large output records or slow commits can trip the
   cap with no state store at all; held output never fires a barrier — dispatch pauses until the commit completes
   (`stoatflow.dispatcher.stall.latency`).
-  KS's `statestore.uncommitted.max.bytes` sets the same cap (its `-1`/disable is refused); KS's 64 MiB default is not
-  adopted — a committing epoch stays in memory until flushed while the next accumulates, and the cap also bounds the
-  epoch size. Watch `stoatflow.barrier.epoch.uncommitted.bytes` (the state total the cap applies to, the persistent
+  KS's `statestore.uncommitted.max.bytes` sets the same cap (its `-1`/disable is refused); KS's default is a fixed
+  64 MiB, StoatFlow derives it from the heap — a committing epoch stays in memory until flushed while the next
+  accumulates, and the cap also bounds the epoch size. Watch `stoatflow.barrier.epoch.uncommitted.bytes` (the state total the cap applies to, the persistent
   timer store included), `stoatflow.store.uncommitted.bytes{store_name}` (which store drives `MEMORY_PRESSURE` commits;
   the timer store's share is the total minus their sum) and, under exactly-once, `stoatflow.eos.send.buffer.bytes` (the
   output held during a commit, counted with the state total).
 - `stoatflow.caching.{max-estimated-bytes (256 MiB), max-entries (unbounded)}` — per-store cache caps →
   `CACHE_PRESSURE` early commit.
-- `stoatflow.rocks-db.preset` — the block cache, shared across all stores, with every store's memtables charged
-  inside it: `LOW_MEMORY` (32 MiB, 8 MiB × 2 write buffers per store) | `DEFAULT` (128 MiB, 16 MiB × 2) |
-  `HIGH_PERFORMANCE` (512 MiB, 64 MiB × 4). Raise it when the block-cache hit ratio falls while the cache is at
-  capacity. It is a budget, not a hard limit: memtables can pass the cache until their flush completes, and table
-  readers, compaction and allocator overhead sit outside it. Kafka Streams instead gives each store its own cache and
-  memtables. The image's `STOATFLOW_ROCKSDB_MB` reservation does not follow the preset — raise it with
-  `HIGH_PERFORMANCE`.
+- RocksDB memory follows **The memory plan** below; `stoatflow.rocks-db.memory-mb` pins the pool.
 - `stoatflow.rocks-db.backend` — `AUTO` (FFM on JVM, JNI on native). If you force `JNI` on the JVM, keep the
   lanes on `PLATFORM` threads (the default): a JNI call pins a virtual thread's carrier.
 - `stoatflow.rocks-db-config-setter` — per-store RocksDB options. The write-ahead log is off by default (the
   changelog is the WAL); while it is, keep `options.db.atomicFlush` on (turning it off WARNs: offsets could reach disk
   ahead of data) and leave `options.write.sync` false (true refuses the store's open — RocksDB rejects synced writes
-  without a WAL).
+  without a WAL). A few options apply on the FFM backend only: on JNI (native images) `db.walCompression`,
+  `cf.maxWriteBufferSizeToMaintain`, `read.autoReadaheadSize` and `table.prepopulateBlockCache` (block-cache prefill,
+  off by default) are not applied — set to anything but the default, each logs one WARN naming it — and
+  `table.useRibbonFilter` falls back to Bloom. `table.blockAlign` applies on both, but RocksDB refuses it while any
+  level is compressed. A setter that raises `writeBufferSize` or `maxWriteBufferNumber` raises the plan's memtable
+  bound Σ with it.
+- Disk shape is fixed, never derived from memory: `writeBufferSize` 16 MiB, `maxWriteBufferNumber` 2,
+  `targetFileSizeBase` 64 MiB, `maxBytesForLevelBase` 256 MiB (measured: 4 MiB buffers write ~2.2× the compaction
+  bytes of 16 MiB). Compression per level: L0 and the level L0 compacts into
+  uncompressed, LZ4 below, the bottom level ZSTD. `maxBytesForLevelBase` is per store (and per window/session segment):
+  a store under 256 MiB keeps all its data in one level, uncompressed, as Kafka Streams does.
+
+## The memory plan
+
+The container's memory limit `M` is the one input; StoatFlow derives the split.
+
+- **The entrypoint** (JVM and native images) sets aside the JVM's own memory — `jvm = max(160 MiB, min(M/4,
+  512 MiB))` on the JVM (G1, metaspace and the code cache measured 130–150 MiB resident on small pods; `M/4` from
+  640 MiB up), `max(32 MiB, min(M/8, 256 MiB))` in a native image (no metaspace, no JIT) — and `headroom = max(32 MiB,
+  5 % of M)` (5 % from 640 MiB up), sets `-Xmx` from the memory profile's brackets (floored at 64 MiB, native 48 MiB)
+  or `STOATFLOW_HEAP_MB` (any value), `-XX:MaxDirectMemorySize = clamp(3 % of M, 64, 128 MiB)`,
+  `-Djdk.nio.maxCachedBufferSize=262144`, and exports `MALLOC_ARENA_MAX=2` unless set. Brackets — share of each slice
+  (first GiB / 1–4 / 4–16 / above 16 GiB): `balanced` (default) 50/30/15/10 %, `state-heavy` 50/15/8/5 %, `heap-heavy`
+  60/70/75/80 %, `lean` 25/30/15/10 % (small, low-throughput apps). Log lines:
+  `StoatFlow heap sizing: source=cgroup-v2, total=16384 MiB, profile=balanced, jvm=512 MiB, headroom=819 MiB,
+  heap=3277 MiB (-Xmx3277m), direct=128 MiB (-XX:MaxDirectMemorySize), MALLOC_ARENA_MAX=2`; a 256 MiB `lean` pod:
+  `StoatFlow heap sizing: source=cgroup-v2, total=256 MiB, profile=lean, jvm=160 MiB, headroom=32 MiB, heap=64 MiB
+  (-Xmx64m), direct=64 MiB (-XX:MaxDirectMemorySize), MALLOC_ARENA_MAX=2`.
+- **The engine** gives RocksDB `M − jvm − heap ceiling − headroom` (or `stoatflow.rocks-db.memory-mb`) and splits it:
+  a native reserve (epoch batches = `state.uncommitted-max-bytes`, 4 MiB per database, 32 MiB per background job),
+  a 10 % allocator slack, and the block cache `(pool − reserve) / 1.1`, shared by every store, 10 % high-priority
+  for index/filter blocks. Every store's memtables are accounted inside the cache by a write-buffer manager whose
+  limit is Σ (each written column family's 16 MiB × 2; a segmented store counts every live segment; the on-disk timer store one
+  family per declared time domain — named timers' up to three families are not counted, up to 96 MiB under); it never stalls
+  a write — RocksDB's per-column-family limit is the hard bound. Background jobs = `clamp(ceil(cores/2), 2, 8)`,
+  stepped down to the largest count that keeps the cache at its 32 MiB floor, never below two — RocksDB runs a flush
+  and a compaction at one job as at two, so the reserve counts at least two (the plan line says why it stepped, e.g.
+  `3 background jobs (16 CPUs; the formula's 8 would leave the cache below its floor)`); a pinned `maxBackgroundJobs`
+  is never changed (a pinned 1 reserves two);
+  open files unlimited from `RLIMIT_NOFILE ≥ 65,536`, else `max(64, nofile / (2 × databases))`.
+- `balanced` at standard sizes (MiB: JVM / heap / headroom / RocksDB pool): 1 GiB 256 / 512 / 51 / 205 (15 stores:
+  cache at its 32 MiB floor with a WARN, 2 background jobs); 2 GiB 512 / 819 / 102 / 615 (15 stores: cache 260, WARN); 4 GiB 512 / 1434 / 205 / 1945; 8 GiB 512 / 2048 / 410 / 5222; 16 GiB 512 / 3277 /
+  819 / 11776; 64 GiB 512 / 8192 / 3277 / 53555. A 15-store topology on 16 GiB: reserve 380, slack 1036, block
+  cache 10360, memtables ≤ 480 inside it. Start-up line: `Memory plan: container 16384 MiB (cgroup-v2), heap ceiling
+  3277 MiB (balanced), RocksDB 11776 MiB → block cache 10360 MiB (memtables ≤ 480 inside it: 15 column families),
+  native reserve 380 MiB (epoch batches 256, 15 databases 60, 2 jobs 64), allocator slack 1036 MiB; 2 background jobs
+  (4 CPUs); open files unlimited (nofile 1048576)`.
+- **No cgroup limit:** no plan — one 256 MiB cache, nothing reserved (bare-metal Linux still sizes the heap from
+  `/proc/meminfo`; otherwise `-XX:MaxRAMPercentage=75`, native `-XX:MaximumHeapSizePercent=75`).
+- **Start-up WARNs** (one each): a pinned pool over what the container leaves; a native reserve leaving < 32 MiB of
+  cache (the cache falls back to 32 MiB; overcommitted); Σ above the cache (the worst case, every column family's
+  memtables full at once — measured under 40 % of Σ in steady state, ~25 % in a catch-up; if reached they would overrun
+  the cache by the difference, which nothing reserves: a larger pod, fewer stores or smaller buffers in a setter where
+  that margin matters); a cache that holds Σ but not 64 MiB more (a performance note: at Σ the memtables crowd out the data blocks); a heap ceiling below `uncommitted-max-bytes` + 48 MiB; a second
+  StoatFlow engine in the JVM in a limited container (it takes the 32 MiB cache floor outside the plan; overcommitted
+  by at least that — without a limit every engine gets the 256 MiB fallback cache); a `tmpfs`
+  state directory (`emptyDir` `medium: Memory` — its bytes count against the limit, unreserved); open-files limits
+  that together pass `RLIMIT_NOFILE` (each database at least 64; many databases or segments → `Too many open files`
+  under compaction: raise `ulimit -n` / the runtime's `nofile`, or fewer databases). Segments opening
+  later re-check the reserve and Σ (one WARN).
+- **Pinning:** heap — `STOATFLOW_HEAP_MB` / the plugins' `heapMb` / your own `-Xmx`; pool —
+  `stoatflow.rocks-db.memory-mb` or `RocksDBConfig(memory = RocksDbMemory.absolute(bytes))`; jobs / open files —
+  `RocksDBConfig.maxBackgroundJobs` / `maxOpenFiles` (`null` = from the plan). Every store opens with the plan's jobs
+  and open files, then its `RocksDBConfigSetter` (one store's setter value stays that store's); the reserve counts the
+  most jobs any store then runs. The plan is per process: several JVMs in one container each plan against all of `M`;
+  in one JVM, a pinned pool in a limited container holds the plan too (a later engine takes the cache floor).
+
+## Sizing memory
+
+The goal is the smallest limit at which the container, the heap and the native memory stay comfortable, not the largest; the block cache may run `tight` when the read latency it costs is acceptable (trade the cache, never the container). `GET /memory` returns the plan,
+each pool's verdict, `fitsMib` (the smallest limit at which every pool holds what it uses: 2 × heap after-GC peak — each
+heap pool after the latest collection that covered it, so G1's young collections count the old generation — the
+measured native residue less the JVM's own unseen memory (unmeasured, without a cgroup: the plan's reserve at that size), the cache's need + Σ with the slack, solved back through the
+brackets; the cache's need is what it holds — capacity − Σ, at most the working set — when its verdict is comfortable
+or oversized, the working set when tight/starved/unknown, the simulated points first), `slackMib` and a profile
+hint (e.g. heap oversized and cache starved → `state-heavy`) — the hint reads the steady state; a stateful app's
+oversized heap is catch-up headroom, so test a catch-up before taking it.
+
+| Verdict | Heap (after-GC peak) | Block cache | Memtables | Native residue | Container (anon memory) |
+|---|---|---|---|---|---|
+| oversized | < 25 % | working set fits in < 70 % of the data capacity | — | — | — |
+| comfortable | 25–60 % | data hit ratio ≥ 0.95, or the working set fits | no stalls, L0 below the slowdown trigger | within its budget | < 85 % |
+| tight | 60–80 % | 0.85–0.95, cache full | stalls, or L0 ≥ 20 | up to 1.5 × the budget | 85–95 % |
+| starved | > 80 %, or GC pauses > 5 % (concurrent ZGC/Shenandoah cycles not counted) | < 0.85, cache full, working set > 2 × capacity | sustained stalls, or L0 ≥ 36 | beyond 1.5 × the budget | > 95 %, a `memory.high`/`oom` event, or the valve active |
+
+The data hit ratio comes from ticker-only RocksDB statistics, on by default (no `statistics-enabled` needed). The report samples from start-up on, a restore included. One
+`Memory report: …` INFO line every 15 minutes while any verdict is tight or starved (WARN while the valve is active); one `… could run in a smaller container …` INFO line, at most every 6 h, when a whole window shows the container comfortable and `fitsMib` ≥ 25 % below the limit. The thresholds are a first calibration: full = 95 % of capacity, the hit ratio needs 1,000 lookups per window, sustained stalls = > 1 % of the window. A native image publishes no heap occupancy after GC: there the heap verdict is `unknown` and `fitsMib` stays empty.
+
+- **Why cache usage alone misleads:** an LRU cache fills to capacity whenever the data is larger — a full cache reads
+  the same at 1 GiB and 4 GiB. Need shows in the hit ratio at other sizes and the working set (the cache verdict,
+  `fitsMib`, the simulated points); resident memory misleads the other way (native memory no RocksDB statistic
+  reports — the residue and the container verdict).
+- **By limit** (default): a generous limit → a representative load with a restart and a restore → read the verdicts
+  and `fitsMib` → **the squeeze**: step the limit down ~15 % at a time while the container stays `comfortable`, no pool turns
+  `starved` and the residue stays no worse than `tight`, and P99 holds; keep one step above the last good one.
+- **By cache:** find the cache from measured hit ratios (simulated points, or runs at two or three sizes) → pin it
+  (`stoatflow.rocks-db.memory-mb` / `RocksDbMemory.absolute`) → `GET /memory/what-if?cache=<MiB>` for the limit → set
+  it and run the same load.
+- **The check, both ways:** the container verdict `comfortable`, no pool `starved` (a starved cache only by choice),
+  the residue no worse than `tight` and not growing, no `memory.high`/`oom` event — over a window with the daily peak,
+  a restart and a restore. Observe ≥ 24 h with `max_over_time` (the report's own window is 15 minutes), and through a
+  catch-up after downtime: every input buffer fills at once — the fetch (`fetch.max.bytes` × brokers), each
+  partition's buffer (`processing.buffered-records-per-partition` records), each lane's queue (`lanes.queue-capacity`
+  records), the epoch cap — none in `fitsMib`; roughly epoch cap + partitions × buffered × record size + lanes × queue
+  capacity × record size + fetch × brokers (measured: a 14-store join app, ~2 KB values, 10 min down, exhausted 256, 819 and
+  1,434 MiB heaps, a 16 GiB pod's 3,278 MiB caught up with ~2 GiB live; bounding fetch/poll/buffers cut the fetch path ~100 → 13 MiB but the lanes and the epoch filled the
+  room) — test a restart into a backlog, give heap for that sum (`heap-heavy`, `STOATFLOW_HEAP_MB`, a larger pod) or
+  shrink its terms (buffered records, queue capacity, `uncommitted-max-bytes`).
+- **Reading a restore:** on a small pod the heap can read `starved` while the JVM's first minute is mostly GC (judge
+  its after-GC peak), and the memtables read `starved` right after while compaction works off the restore's L0 files —
+  neither is a short pool; a restore holds native memory outside the block cache (up to ~2× RocksDB's reserve at 1 GiB,
+  14 stores), carried by the residue's budget and the headroom.
+- **Starting sizes:** stateless 256 MiB JVM / 128 MiB native (`lean`; at ~1,000 msg/s heap, container and residue read `tight`;
+  at 512 MiB heap and container are comfortable, the residue stays `tight` — healthy; measured `comfortable` from
+  768 MiB, where the JVM share grows past 160 MiB); stateful with a few stores 512 MiB–1 GiB (`lean`); many stores or GBs of state:
+  `GET /memory/what-if?cache=<hot data MiB>`; unknown: 4 GiB `balanced`, then squeeze. Porting from Kafka Streams:
+  `?cache=<the fleet's summed block caches>`; do not sum the fleet's heaps.
+- **Deliberate under-provisioning:** a `tight` (even `starved`) block cache costs read latency and CPU and is a valid
+  choice while lag stays flat and P99 meets its objective; a `tight`/`starved` container, a `starved` heap or residue,
+  or valve steps in steady state end in OOM kills and restores — never accept those. A restart with no
+  `OutOfMemoryError` in the log: `kubectl describe pod` (OOMKilled vs liveness-probe events) — on 1–2 CPUs during a
+  restore usually the probe (startup probe, `timeoutSeconds: 3`).
+- **What-if:** `GET /memory/what-if?limit=4096 | cache=2048 | heap=1536 [&profile=state-heavy]` — at most one size
+  (MiB); none → the running plan, `/memory`'s (its heap the JVM's own; also without a limit); 400 for a bad question, 503 before start; changes nothing. 15-store example: `?cache=2048` → 4,955 MiB (heap 1,562, pool 2,633).
+- **Simulated cache points** (`stoatflow.rocks-db.simulated-cache.enabled: true`, opt-in): RocksDB's SimCache around
+  the block cache reports the hit ratio caches of ½×, 1×, 2× and 4× the size would have, one 15-minute window per size
+  (its first 5 minutes warm up),
+  without allocating that memory (`GET /memory` `simulated`, `stoatflow.memory.cache.simulated.hit.ratio{capacity}`);
+  `fitsMib` and the what-if use them (the smallest simulated size within 0.01 of the best simulated ratio — compared
+  with each other only: they count every block lookup, the real cache data blocks alone). The plan reserves the
+  simulated cache's own entries while it is on (~100 B per block at the 4× step: ~10 % of the cache with 4 KiB
+  blocks; `simulated cache` in the plan line's native reserve, `simulated-cache` in `/memory`'s plan). Both backends; Linux (glibc) and macOS only — elsewhere one WARN and they stay off.
+- **Native residue** = cgroup anonymous memory − heap committed − JVM non-heap committed − direct and mapped buffers −
+  RocksDB's accounted memory (cache usage, table readers): `stoatflow.memory.native.unaccounted.bytes`. Its budget:
+  the plan's native reserve + allocator slack, plus the part of the JVM's native share its own memory pools (MXBeans)
+  do not report (GC structures, thread stacks) — so a stateless app in a limited container gets a residue verdict too.
+  A growing residue is fragmentation or native memory outside every pool.
+- **Pressure valve:** above 90 % anonymous memory of the limit, or rising `memory.high` events, the engine lowers the
+  block cache 20 % per step (at most every 30 s, floor 32 MiB), WARNs each step, and raises it back in 10 % steps
+  after 5 minutes below 80 %. Both backends. It never steps a cache whose evictable part (usage less memtable reservations and pinned blocks) is no more than the
+  step leaves; once the
+  cache can give no more it WARNs once that the memory is outside it. `stoatflow.memory.valve.steps.total`; a stepping
+  valve means the container is too small — raise the limit or lower the heap.
+
+## Small pods
+
+- **Profile `lean`** (`STOATFLOW_MEMORY_PROFILE=lean`; Gradle `memoryProfile.set("lean")`; Maven
+  `stoatflow.docker.memoryProfile=lean`): a quarter of the first GiB for the heap, then as `balanced` — for small,
+  low-throughput apps.
+- **Smallest documented pods** (the plan fits, no overcommit WARN), with `lean` — MiB: JVM / heap / headroom / RocksDB
+  pool → cache:
+  JVM stateless 256 → 160 / 64 / 32 / — ; JVM stateful 512 (2 stores, 4 CPUs) → 160 / 128 / 32 / 192 → cache 80
+  (`uncommitted-max-bytes` 32); native stateless 128 → 32 / 48 / 32 / (16 unused); native stateful 256 (2 stores,
+  2 CPUs) → 32 / 64 / 32 / 128 → cache 36 (`uncommitted-max-bytes` 16). Below them the plan WARNs (a stateful JVM app
+  at 384 MiB falls to the 32 MiB cache floor, 1 job); on `balanced` a 512 MiB stateful pod gives the heap 256 MiB and
+  leaves RocksDB 64 MiB — too little. Both stateful rows log a Σ WARN (2 stores × 16 MiB × 2 = 64 MiB): the JVM
+  row's 80 MiB cache holds Σ but not 64 MiB more, the native row's 36 MiB cache is below it — the worst case, not an
+  overcommit. These sizes hold an app with a few stores: with 14 stores (Σ 448 MiB) and 2 CPUs, at 1 GiB (cache 251 MiB)
+  a full restore of 34 M records took ~9 min and steady state at 100 msg/s ran stall-free; at 512 MiB the cache sits
+  near its 32 MiB floor and the restore crawled (3 of 14 stores in 10 min) — recommend a larger pod. On 1–2 CPUs a restore saturates them:
+  recommend a startup probe covering the restore and liveness `timeoutSeconds` ≥ 3 (a 1 s timeout restarted the 1 GiB
+  restore every few minutes). `GET /memory/what-if?limit=…` shows the
+  plan and its WARNs at any size.
+- **Recommend the native image at 256 MiB and below.** Measured at ~50 records/s in local Docker: JVM stateless
+  160–185 MiB resident, stateful 180–215 MiB (232 MiB during a full restore at 512 MiB); native stateless 16–35 MiB,
+  stateful 45–55 MiB. The JVM's own G1, metaspace and code cache are 130–150 MiB of the JVM figures.
+- **G1 stays** the collector: Serial GC saved only ~15 MiB resident. Optional G1 trims for a small JVM pod — together
+  15–25 MiB, throughput cost not measured yet, so **not defaults**: GC threads follow the container's CPU limit (set a
+  CPU limit, or `-XX:ParallelGCThreads` / `-XX:ConcGCThreads`); `-XX:ReservedCodeCacheSize`; `-XX:CICompilerCount`;
+  `-Xss`; heap uncommit with `-XX:G1PeriodicGCInterval` and tighter `-XX:MinHeapFreeRatio` / `-XX:MaxHeapFreeRatio`.
+  Pass them through the build's `jvmFlags` or `JAVA_TOOL_OPTIONS`; keep one only if resident memory, `GET /memory`
+  and the P99 agree under load.
+- The heap's caps are bounds, not allocations: the producer's 256 MiB `buffer.memory` and `uncommitted-max-bytes` fill
+  only as far as the rate drives them; a small heap at a higher rate wants a smaller `buffer.memory`.
 
 ## Timer cache (every timer backend)
 
@@ -202,8 +384,13 @@ restores it. One-time pre-1.0 break, no migration path.
 |---|---|
 | Lag grows while the CPU is idle (CPU-bound stateful) | raise `lanes.count` toward the cores |
 | I/O-bound throughput plateau | raise `lanes.count` (4×–8× cores) + `lanes.thread-type: VIRTUAL` |
-| OOMKilled | lower `state.uncommitted-max-bytes`; check `rocks-db.preset` |
-| Block-cache hit ratio dropping at capacity | `rocks-db.preset: HIGH_PERFORMANCE` |
+| OOMKilled | read `GET /memory` (which pool, the container verdict, the residue); lower `state.uncommitted-max-bytes`; raise the limit or lower the heap |
+| `block-cache` starved (hit ratio < 0.85, cache full, working set > 2 × capacity) | a larger limit or `state-heavy`; ask `/memory/what-if` first — or accept it for a latency-insensitive app |
+| `Memory report: this application could run in a smaller container` / `fitsMib` ≪ limit for days | the squeeze; `GET /memory/what-if?limit=<fits>` |
+| `heap` oversized and `block-cache` tight/starved | `state-heavy`, after testing a restart into a backlog on its smaller heap: a steady-state `oversized` heap is catch-up headroom (a 16 GiB `balanced` pod caught up 10 min of backlog with ~2 GiB live; `state-heavy`'s 1,956 MiB would not hold that) |
+| `heap` starved | `heap-heavy`, `STOATFLOW_HEAP_MB`, or a smaller `uncommitted-max-bytes` |
+| Valve steps in the log (`stoatflow.memory.valve.steps.total` rising) | raise the container limit or lower the heap |
+| A small, low-rate app on a pod far larger than it uses | `lean` in a 256 MiB (stateless) / 512 MiB (stateful, a few stores) pod, or the native image at 128 / 256 MiB (see Small pods) |
 | Commit latency too high | raise the `commit-barrier` interval bounds |
 | Slow cold start | raise `restoration-consumer.max.poll.records`; ensure a warm PVC |
 | Event time advances in steps during a catch-up, `watermark.timer.held` toggling or `rate(watermark_timer_held_time_total)` high | raise `timer-backend.max-cached-timers` (memory ≈ 2 × it entries, each a key plus ≤ 1 KiB of headers); keep I/O out of `onTimer` |

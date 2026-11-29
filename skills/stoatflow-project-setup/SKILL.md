@@ -13,17 +13,26 @@ Maven Central** — it is a commercial product served only from the private repo
 
 ## Coordinates
 
-Group `io.stoatflow`. Four published modules:
+Group `io.stoatflow`. The published modules:
 
 - `io.stoatflow:stoatflow-runtime` — batteries-included runtime (HTTP, metrics, health); transitively
-  pulls `-core`. The usual single main dependency.
+  pulls `-core` and `-config`. The usual single main dependency.
 - `io.stoatflow:stoatflow-core` — DSL + engine only.
+- `io.stoatflow:stoatflow-config` — the configuration layer (YAML, environment variables, `-D`, `${secret:…}`, and
+  binding the application's own sections to data classes / records; package `io.stoatflow.config`). BOM-managed and
+  brought in by `stoatflow-runtime`: declare it only to use it without the runtime.
 - `io.stoatflow:stoatflow-test-utils` (test scope) — broker-free `TopologyTestDriver` (pairs with `-core`).
-- `io.stoatflow:stoatflow-test-runtime` (test scope) — loads `application.yaml` (pairs with `-runtime`).
+- `io.stoatflow:stoatflow-test-runtime` (test scope) — `StoatFlowTestDriver`: a `TopologyTestDriver` over the
+  application's configuration (`application.yaml`, overlays, `-D`, variables; pairs with `-runtime`).
 
 `mavenCentral()` stays in your repository list — but only to resolve ordinary third-party deps
 (kafka-clients, rocksdbjni). The one Apache Kafka type you touch directly is
 `org.apache.kafka.common.serialization.Serdes` (transitive). There is **no** `kafka-streams` dependency.
+
+Let the BOM manage `org.rocksdb:rocksdbjni` (11.8.1) — don't pin it yourself: an app with a RocksDB store refuses to
+start on RocksDB older than 11.8.0, and with Maven a nearer `rocksdbjni` declaration wins over the BOM.
+On Linux the native library needs glibc 2.17 and libstdc++ from GCC 6 or later — every current distribution and the
+images the plugin builds meet it; a CentOS / RHEL 7 base image does not.
 
 ## Gradle (full snippets in references/build-setup.md)
 
@@ -38,7 +47,7 @@ stoatflowRepoToken=PASTE_YOUR_MAVEN_TOKEN_FROM_THE_ONBOARDING_EMAIL
 ```kotlin
 // build.gradle.kts
 plugins {
-    kotlin("jvm") version "2.4.0"          // omit for a Java-only project
+    kotlin("jvm") version "2.4.21"          // omit for a Java-only project
     id("io.stoatflow") version "<stoatflow-version>"
 }
 stoatflow { mainClass.set("com.example.MainKt") }
@@ -67,9 +76,11 @@ StoatFlow verifies a signed licence **offline** at `start()` — no licence serv
 `https://stoatflow.io/trial` — the licence and the Maven token arrive together by email, nothing is shown on
 screen — and a commercial licence comes from `sales@stoatflow.io`). Precedence: env var >
 `-D` system property > `application.yaml` (`stoatflow.licence.key`); else a file (`STOATFLOW_LICENCE_FILE`,
-default `~/.stoatflow/licence.key`, chmod 600; only a root-owned mount, such as a Kubernetes Secret with `fsGroup` and `defaultMode: 0440`, may also be group-readable). An explicit key always beats a file. In `application.yaml`,
-interpolate to keep the literal out of VCS: `key: ${STOATFLOW_LICENCE_KEY}`. Note the British spelling:
-`STOATFLOW_LICENSE_*` is not read.
+default `~/.stoatflow/licence.key`, chmod 600; only a root-owned mount, such as a Kubernetes Secret with `fsGroup` and `defaultMode: 0440`, may also be group-readable). An explicit key always beats a file. Never commit the
+literal: `STOATFLOW_LICENCE_KEY` is `stoatflow.licence.key` itself (no YAML needed), or, with the key mounted as a
+file in `/run/secrets` (Docker secrets, a Kubernetes Secret volume), `key: ${secret:licence}` in `application.yaml`.
+`/config` and logs never show it. Note the British spelling: `STOATFLOW_LICENSE_*` is not read (it WARNs at start,
+suggesting the `LICENCE` name).
 
 Each deployment declares an **environment class** (`STOATFLOW_LICENCE_ENVIRONMENT_CLASS`): `production` (the
 default), `staging`, `development` or `other`. The licence prices the classes it lists; unlisted classes are

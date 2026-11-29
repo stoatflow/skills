@@ -45,6 +45,11 @@ All run **inside one quiesce window with the KS app cleanly stopped**; each is r
 
 ## The config (`migration.yaml`)
 
+A YAML file (`.yaml`/`.yml`), and the tool's whole configuration — no variable, `-D` or overlay overrides a key, while
+placeholders in it still resolve (`${VAR}` from the environment, `${secret:name}` from the secrets directory: keep a
+SASL password out of the file). Another kind of file, or a malformed value, exits 2 listing every problem with its key
+and line.
+
 ```yaml
 kafka:
   bootstrap.servers: broker:9092

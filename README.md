@@ -7,7 +7,7 @@ Kafka-Streams training makes it *confidently wrong* on exactly the points where 
 import root, the `EXACTLY_ONCE` default, single-instance scaling (lanes, not replicas), the private Maven
 repository, watermark semantics, and more. This pack puts the right answers in front of the assistant.
 
-> **Targets StoatFlow 1.0.0-rc.6** (Kafka Streams 4.4 API surface). Pre-GA — the API may still
+> **Targets StoatFlow 1.0.0-rc.7** (Kafka Streams 4.4 API surface). Pre-GA — the API may still
 > change. If your StoatFlow version differs, use the matching tagged release of this pack (`git tag` /
 > release list).
 
@@ -20,7 +20,7 @@ Six task-cut skills + a shared primer:
 | `stoatflow-build-topology` | writing topology code (DSL, Processor API, serdes, state stores, DLQ) |
 | `stoatflow-test` | writing tests (`TopologyTestDriver`, integration tests) |
 | `stoatflow-port-from-ks` | porting a Kafka Streams / KSML app (code **and** state) |
-| `stoatflow-configure` | configuring an app (`application.yaml`, guarantees, lanes, HA) |
+| `stoatflow-configure` | configuring an app (`application.yaml`, environment variables, secrets, your own config sections, guarantees, lanes, HA) |
 | `stoatflow-project-setup` | wiring the build (private Maven repo, license, JDK 25, Docker, native image) |
 | `stoatflow-operate` | deploying and running it (single-instance Kubernetes, HA, probes, metrics, tuning) |
 

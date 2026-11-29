@@ -9,12 +9,14 @@ Read endpoints are `GET` (wrong method → 405; pre-startup → 503). **Expose o
 | `/health/live` | GET | Liveness — process healthy enough to stay alive? (200 UP / 503 DOWN). Flips DOWN if the commit pipeline freezes past `stoatflow.commit-stall.threshold-ms` (45 s). The licence never fails liveness. |
 | `/health/ready` | GET | Readiness — ready to process? 503 throughout restoration. Licence `VALID`, `UNVERIFIED` (registry unavailable, count unchecked) and `EXPIRED` are UP (an expired licence never stops a running instance); no licence (`NO_KEY`) → 503. |
 | `/info` | GET | App id, effective lane count (`app.lanes`) and record-lane thread type (`app.laneThreadType`; under DIRECT dispatch, `topology.dispatchMode`, no record lanes run), JVM/Kafka info, uptime, state, registered endpoints. |
-| `/config` | GET | Merged effective config, secrets masked (YAML; JSON via `Accept`). |
+| `/config` | GET | Merged effective config (YAML; JSON via `Accept`): StoatFlow's sections, then every application section bound through the runtime's configuration (`payments-db`, …). Masked: `Secret` fields; values from `${secret:…}` or another sensitive resolver under any key (StoatFlow's sections too, for a runtime started with `fromConfig`); and keys whose name contains `password`, `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` in any spelling (`oauth-issuer`, `tokenizer` too) — the whole value under such a key (a list or map included) or section; a URL's `user:password@` is stripped; the licence key never shows. |
 | `/topology` `/topology/ks` `/topology/compiled` | GET | Native view · Kafka-Streams-compatible `describe()` view · compiled internal view. `/topology/ks` (JSON with `Accept: application/json`) is the pull equivalent of KS 4.4's KIP-1331 topology-description push — StoatFlow is a classic consumer group, so `describeStreamsGroups` never lists it (KSC-113). |
 | `/state` | GET | Lifecycle state + transition history. |
 | `/consumer` | GET | Consumer-group metadata, subscription, last commit time, per-partition buffer + pause state (`paused` for any reason: full buffer, the application pause, start-up restoration; watermark alignment never pauses). |
 | `/offsets` | GET | Per-partition committed source offsets + lag, and committed changelog offsets per store. |
 | `/watermarks` | GET | Global + per-partition event-time watermarks, idle flags, last event times. A partition whose next record is stamped in the future and held behind older records also shows `previewWatermarkMs` (what it counts with in the global watermark, while that is above its own) and `headHeldSinceMs`. With watermark alignment: `alignmentGroup`, `alignmentHeld`, `driftFromGroupMinMs` per partition, `alignmentGroupMins`, and `alignmentBinding` — `{group, partition, emptyLaggards, sinceMs}` of the hold keeping the whole application waiting, or `null` (also while a pause or backpressure, not the hold, is what stops dispatch; `sinceMs` survives that). A partition that waited in a hold with records buffered does not count that wait as silence: its `lastEventTimeMs` moves forward by it afterwards. Bounded timer cache (every timer backend): `rawGlobalMs`/`rawGlobalIso` (event time without the timer hold — ahead of `globalMs` only while it binds), `timerFrontierMs` (the first stored event-time timer not yet loaded, `null` when all are; `globalMs` never passes it; it moves back when a timer registers below it, `globalMs` never does), `timerHeld`/`timerHeldSinceMs`, and per partition `timerFrontierHeld` with `timerFrontierHeadMs` (the waiting record's time) and `timerFrontierContributionMs` (what it counts with — capped at the frontier, so it moves back with it). |
+| `/memory` | GET | The memory report: `profile`, `limitSource` (`cgroup-v2`/`cgroup-v1`/`none`), `limitMib`, `poolMode` (`planned`, `absolute` = `rocks-db.memory-mb`, `no-limit`, `second-engine`, `no-rocksdb`), `plan` in MiB (`jvm`, `heap`, `headroom`, `rocksdb`, `block-cache`, `memtables`, `native-reserve`, `epoch-batches`, `databases`, `background-jobs`, `allocator-slack`), `verdicts` per pool (`heap`, `block-cache`, `memtables`, `native-residue`, `container` → `oversized`/`comfortable`/`tight`/`starved`/`unknown`), `fitsMib` (the smallest limit that holds what every pool uses; `null` until measured), `slackMib`, `hint`, `valve` (`active`, `steps`), `simulated` (`[{capacityBytes, dataHitRatio}]`), `signals`, `warnings`, `sampledAtMs`, `planLine`. Before the first sample, the plan alone. |
+| `/memory/what-if` | GET | The plan's own function on another input, read-only: `?limit=<MiB>` (the split there), `?cache=<MiB>` (the smallest limit giving that block cache), `?heap=<MiB>` (the smallest limit giving that heap) — at most one — optionally `&profile=`. Answers `question`, `profile`, `limitMib`, `plan`, `measured` (hit ratio, simulated point, residue peak), `warnings`, `error`; no size → the plan the engine runs on (also without a container limit); 400 for a bad question, 503 before the application has started. |
 | `/licence/usage` | GET | The licence usage report (`stoatflow-usage/1`, the same JSON as `stoatflow-licence-tool report`) for `from`…`to` (UTC days, `YYYY-MM-DD`; default the last 30 days, at most 400), read from the licence history topic on demand; `include-app-names=true` adds names in clear (hashed otherwise). 400 bad parameter, 503 no licence registry / history unreadable. In-cluster only. |
 | `/licence` | GET | Offline licence state: `status` (`VALID`, `UNVERIFIED`, `EXPIRED`, `NO_KEY`), `licenceId`, `sequence`, `licensee`, `customer`, `tier`, `scope`, `expiresAt`, `daysRemaining`, `restartGraceEndsAt`, `environmentClass`, `environment`, `service`, `applicationId`, `haMode`, `haRole`, `clusterId`, `allowances` (per class: `licensed`, `cap`, `registered`, `starting`, `standbysRunning`, `standbysCounted`, `free`), `services` (`service`, `environment`, `class`, `applicationIds`, `counts`) and `registry` (`available`, `topic`, `historyTopic`, `brokerClock`, `clockSkewMs`). |
 | `/pause` `/unpause` | POST | Pause (→ `DRAINING` → `PAUSED`, readiness DOWN, no rebalance) / resume (→ `RUNNING`). Wrong state → 400. |
@@ -161,9 +163,35 @@ non-zero), `estimate.pending.compaction.bytes` (climbing = compaction losing gro
 `block.cache.{,data.,index.,filter.}hit.ratio`, `{total,live}.sst.files.size.bytes`, `estimate.num.keys`
 (the RocksDB counterpart of `store.num.keys`, which covers in-memory stores only), and the three global
 `shared.block.cache.{capacity,usage,pinned.usage}.bytes` — StoatFlow runs one LRU cache across all
-stores, so prefer those over the per-store duplicates that exist for KS-dashboard portability. Two
+stores, so prefer those over the per-store duplicates that exist for KS-dashboard portability. Usage and pinned
+usage include every store's memtables (the write-buffer manager accounts them inside the cache) besides blocks
+pinned by iterators; the capacity follows the memory plan (and the pressure valve). A full cache says nothing about
+whether it is large enough — the memory meters below do. Two
 caveats: `open.files` is not published (its RocksDB ticker is gone in the bundled RocksJava), and
 `*.min.ms` is JNI-only (the default FFM backend's statistics dump has no MIN token).
+
+**Memory (`stoatflow.memory.*`)** — registered whenever metrics are enabled, every recording level; the memory
+report (`GET /memory`) as meters:
+
+- `stoatflow.memory.plan.bytes{pool}` (gauge) — the plan's split: `jvm`, `heap`, `headroom`, `rocksdb`, `block-cache`,
+  `memtables` (Σ, inside the cache), `native-reserve` and its terms `epoch-batches`, `databases`, `background-jobs`,
+  `allocator-slack`, and `simulated-cache` with the simulated points on — `/memory`'s plan keys; they nest, never add up.
+- `stoatflow.memory.verdict{pool}` (gauge) — `heap`, `block-cache`, `memtables`, `native-residue`, `container`:
+  0 oversized, 1 comfortable, 2 tight, 3 starved, -1 unknown. Alert: `max(stoatflow_memory_verdict{pool!="block-cache"})
+  == 3` for 30m (a starved cache costs latency, not a restart); the residue at `== 3` only — the smallest pods run it
+  `tight` while healthy. Dashboard + recording rule: the website's Operating → Right-sizing memory page.
+- `stoatflow.memory.fits.bytes` (gauge) — the smallest limit that holds what every pool uses (a comfortable or
+  oversized cache counts what it holds, a tight or starved one its working set); NaN until measured.
+- `stoatflow.memory.limit.bytes` (gauge) — the container limit the plan used; NaN without one. `1 - fits / limit` =
+  the share the container could shrink by.
+- `stoatflow.memory.native.unaccounted.bytes` (gauge) — the native residue: cgroup anonymous memory − heap − JVM
+  non-heap − direct/mapped buffers − RocksDB's accounted memory. Should stay within its budget: the plan's native
+  reserve and allocator slack, plus the part of the JVM's native share its own memory pools do not report (GC
+  structures, thread stacks) — so a stateless app in a limited container gets a residue verdict too.
+- `stoatflow.memory.valve.steps.total` (counter) — pressure-valve steps (cache lowered/raised). Alert on any
+  increase: the container ran short.
+- `stoatflow.memory.cache.simulated.hit.ratio{capacity}` (gauge, `0.5x`/`1x`/`2x`/`4x`) — the simulated cache points
+  (opt-in `rocks-db.simulated-cache.enabled`); NaN while off or unmeasured.
 
 - `stoatflow.dlq.records.sent.total{source}` — dead letters the exception handlers sent, by handler
   (`deserialization`, `processing`, `production`): a dead-letter topic's inflow without reading the topic. Under
@@ -202,7 +230,7 @@ caveats: `open.files` is not published (its RocksDB ticker is gone in the bundle
   record was preserved, not dropped).
 - `stoatflow.dlq.abort.dropped.records` was **retired** (ADR-140). It counted the source records an abort
   permanently dropped; aborts no longer drop them.
-- `stoatflow.dropped.records.total{reason}` — twelve reasons. Three are the exception handlers' `continue`, each counted
+- `stoatflow.dropped.records.total{reason}` — fourteen reasons. Three are the exception handlers' `continue`, each counted
   as Kafka Streams counts it in `dropped-records`: `deserialization` (a key or value that failed to deserialize; also
   a WARN with the exception, at most once a minute per partition), `processing` (a record, timer fire, punctuation or
   scheduled-source fire that failed in user code; no engine log line, the handler logs), `production` (a key or value
@@ -223,8 +251,12 @@ caveats: `open.files` is not published (its RocksDB ticker is gone in the bundle
   back as `null` — counted where Kafka Streams counts it), `join_null_value`,
   `table_source_null_key`, `null_window_value` (a time or sliding window whose value
   the value serde reads back as `null`: its final `OnWindowClose` result is not emitted, counted once at close — a
-  session in that state is forwarded as `null`, as in Kafka Streams). The tag *is* the semantics — always group
-  by it rather than alerting on the bare total.
+  session in that state is forwarded as `null`, as in Kafka Streams), `expired_window` / `expired_session` (a write to
+  a window or session store for a window or session its retention has already passed — a stream–stream join input
+  later than its join store's retention, or a Processor API store write; the store keeps no such write, as Kafka
+  Streams' stores skip one to an expired segment; a WARN at most once a minute per store. A join input counted here
+  still emits its own result — in a left or outer join its `null`-side one — and no later input can match it). The
+  tag *is* the semantics — always group by it rather than alerting on the bare total.
 - `stoatflow.sink.records.negative.timestamp.total{sink_name,topic}` — output records whose event time was negative
   (a valid event time in StoatFlow). Kafka cannot store a negative timestamp, so the sink sends the record without one
   and the producer (`CreateTime`) or broker (`LogAppendTime`) stamps the wall-clock time, as Flink's `KafkaSink` does.
@@ -334,8 +366,9 @@ caveats: `open.files` is not published (its RocksDB ticker is gone in the bundle
   whose footprint grows while the active's stays flat is a real signal, not the documented normal.
 - `stoatflow.store.versioned.sweep.reclaimed.total{store_name}` and
   `stoatflow.store.versioned.sweep.tombstones.total{store_name}` (`info`) — versions the sweep removed
-  from the **local store**, and the reclamation tombstones it wrote to the **changelog**. Read them as a
-  pair. A versioned changelog's key is the composite `[key][timestamp]`, so log compaction can never
+  from the **local store**, and the reclamation tombstones written to the **changelog** for them (on the
+  RocksDB store both count once the commit of the epoch that reclaimed them has been written to the store, so
+  the pair moves together; an aborted commit counts on neither side). Read them as a pair. A versioned changelog's key is the composite `[key][timestamp]`, so log compaction can never
   collapse versions on its own; the topic is bounded only because the sweep writes one Kafka null per
   reclaimed version. In a healthy steady state the two counters track each other. **A persistent gap —
   reclaiming but not tombstoning — means the local store is shedding while the topic grows without

@@ -114,7 +114,8 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
   as Kafka Streams does, configure `FailOnInvalidTimestamp` or `LogAndSkipOnInvalidTimestamp`
   (`io.stoatflow.core.processor`) as `default.timestamp.extractor` or via `Consumed.withTimestampExtractor(...)`.
 - **Scale with lanes, not partitions/replicas** — parallelism is `stoatflow.lanes.count` (default
-  `max(2, CPU cores / 4)` per sub-topology, on `PLATFORM` threads; `withNumberOfLanes(n)` for one sub-topology), a
+  `max(2, CPU cores / 4)` per sub-topology, twice that up to the cores for a table-table join's merge chain, on
+  `PLATFORM` threads; `withNumberOfLanes(n)` for one sub-topology), a
   virtual-partition count independent of the topic's Kafka partitions. Blocking I/O in a processor: many lanes
   with `lanes.thread-type: VIRTUAL`. Never suggest `replicas: N`.
 - **Handle `null` values (tombstones)** — mappers/predicates/foreach receive `null` values on KTable

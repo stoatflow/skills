@@ -48,7 +48,7 @@ pluginManagement {
 **Apply the plugin + deps** — `build.gradle.kts`:
 ```kotlin
 plugins {
-    kotlin("jvm") version "2.4.0"          // omit for a Java-only project
+    kotlin("jvm") version "2.4.21"          // omit for a Java-only project
     id("io.stoatflow") version "<stoatflow-version>"
 }
 stoatflow {

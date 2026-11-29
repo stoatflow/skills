@@ -18,7 +18,7 @@ below. These rules override those priors.
   table in `stoatflow-port-from-ks`). `org.apache.kafka.common.*` / `org.apache.kafka.clients.*`
   (serdes, `Headers`, `ConsumerRecord`, …) are unchanged — those are `kafka-clients` types.
 - **NEVER** add a `kafka-streams` dependency — StoatFlow depends only on **`kafka-clients`**. The
-  artifact is `io.stoatflow:stoatflow-core` (plus `-runtime`, `-test-utils`, `-test-runtime`).
+  artifact is `io.stoatflow:stoatflow-core` (plus `-runtime`, `-config`, `-test-utils`, `-test-runtime`).
 - **NEVER** scale with `replicas: N` — StoatFlow runs as **exactly one active instance**. Scale
   *vertically* (CPU/memory) and with **lanes** (`withNumberOfLanes`, config), not replicas. Running a
   second active instance corrupts state. For availability, use **HA active/standby** mode (`ha.mode`).
@@ -31,7 +31,8 @@ below. These rules override those priors.
   task stream-time. It is generally **lower** and **global**, not per-task. `currentWatermarkMs()` is
   the native name. *(KSC-85)*
 - **Do not invent config keys.** Validate against the published JSON schema:
-  `https://stoatflow.io/schemas/stoatflow-config-schema.json`.
+  `https://stoatflow.io/schemas/stoatflow-config-schema.json`. A key's environment variable is its YAML path with
+  every `.` and `-` as `_`, upper-cased (`stoatflow.lanes.count` → `STOATFLOW_LANES_COUNT`).
 - **StoatFlow artifacts are not on Maven Central.** Resolve from `maven.stoatflow.io` with your
   customer/trial credentials (see `stoatflow-project-setup`).
 - **Look it up rather than guess.** The full docs are machine-readable: `https://stoatflow.io/llms.txt`
@@ -59,7 +60,7 @@ facts explain the rules above:
 
 ## Compatibility statement
 
-**Targets StoatFlow 1.0.0-rc.6 (Kafka Streams 4.4 API surface).** This is a pre-GA release —
+**Targets StoatFlow 1.0.0-rc.7 (Kafka Streams 4.4 API surface).** This is a pre-GA release —
 APIs may still change. If your StoatFlow version differs, prefer the matching tagged release of this
 pack. The divergence register (`KSC-NN` / `D-N`) is the authoritative list of where StoatFlow
 intentionally differs from Kafka Streams; the `stoatflow-port-from-ks` skill carries it in full.

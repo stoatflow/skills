@@ -175,7 +175,12 @@ GlobalKTable joins only: `ValueJoinerWithStreamAndMappedKey<K,GK,V,GV,VR> = (str
   emissions, can do the same); a late match against the buffered record itself never also yields its null side. A record whose window has **already
   closed** when it arrives (`ts + after` for a left record / `ts + before` for a right one, `+ grace`, at or behind the
   watermark) is never buffered: if unmatched, its null-side result is emitted at once under its own timestamp — Kafka
-  Streams' late branch; only the clock differs (watermark vs KS stream time).
+  Streams' late branch; only the clock differs (watermark vs KS stream time). A record older than its join store's
+  retention is not written to the store either, so no later record can match it — one result per input, as in Kafka
+  Streams (counted as `stoatflow.dropped.records.total{reason=expired_window}`, KS's skipped store write), from the
+  first record after a restart or promotion too. Retention is a minimum, as in KS: a RocksDB join store expires whole
+  segments and keeps a record up to one segment interval past retention (it can still match there); an in-memory store
+  (the `TopologyTestDriver`'s) keeps exactly the retention.
 - **Stream-table:** `stream.join(table, joiner, Joined?)` / `leftJoin` — point-in-time lookup (table
   updates do **not** re-trigger); **no `outerJoin`**; key preserved; any readable table (below). With no re-key it
   reads the table on its own lane; after a re-key it reads it from another lane (see *Exactly-once reads* below). `Joined`

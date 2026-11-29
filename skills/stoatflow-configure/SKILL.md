@@ -1,6 +1,6 @@
 ---
 name: stoatflow-configure
-description: Configure a StoatFlow application — application.yaml (stoatflow.* / runtime.* keys), the typed StreamsConfig builder, or a Kafka Streams Properties/StreamsConfig adapter. Processing guarantee, lanes, commit barriers, state/memory/RocksDB, changelog, watermarks, HA, licence, the Kafka client config merge, and the runtime HTTP/metrics/health surface. Use for StoatFlow configuration; for build/dependency setup use stoatflow-project-setup.
+description: Configure a StoatFlow application — application.yaml (stoatflow.* / runtime.* keys), environment-variable and -D overrides, overlays, ${secret:…} placeholders, the application's own configuration sections (Configuration.bind), the typed StreamsConfig builder, or a Kafka Streams Properties/StreamsConfig adapter. Processing guarantee, lanes, commit barriers, state/memory/RocksDB, changelog, watermarks, HA, licence, the Kafka client config merge, and the runtime HTTP/metrics/health surface. Use for StoatFlow configuration; for build/dependency setup use stoatflow-project-setup.
 license: Apache-2.0
 ---
 
@@ -14,8 +14,10 @@ Read `references/stoatflow-primer.md` first. **Do not invent config keys** — e
 ## Two configuration surfaces
 
 1. **`application.yaml`** (with `:stoatflow-runtime`) — three top-level groups: **`stoatflow:`** (engine),
-   **`runtime:`** (HTTP/metrics/health wrapper), **`logging:`** (per-logger levels). `${VAR:-default}`
-   interpolation is resolved at load. Only `stoatflow.application-id` is required.
+   **`runtime:`** (HTTP/metrics/health wrapper), **`logging:`** (per-logger levels), next to any sections of the
+   application's own. Every key can be overridden by an environment variable or a `-D` system property, and
+   placeholders (`${VAR:-default}`, `${secret:name}`) are resolved at load — see below. Only
+   `stoatflow.application-id` is required.
 2. **Typed `StreamsConfig.Builder`** (with `:core`) — `StreamsConfig.builder(applicationId, bootstrapServers)`
    + fluent setters, or `streamsConfigOverrides { … }` in the runtime builder. A Kafka Streams
    `Properties`/`Map` adapts in via `StreamsConfig.fromProperties(props).build()` / `fromMap(map).build()`
@@ -32,10 +34,10 @@ stoatflow:
     count: 4                               # default: max(2, CPU cores / 4) per sub-topology
   state:
     dir: /var/lib/stoatflow/state
-  rocks-db:
-    preset: DEFAULT                        # DEFAULT | LOW_MEMORY | HIGH_PERFORMANCE
+  # rocks-db:
+  #   memory-mb: 2048                      # optional: pin the RocksDB pool; unset = the memory plan sizes it
   licence:
-    key: ${STOATFLOW_LICENCE_KEY}
+    key: ${secret:licence}                 # the file "licence" in /run/secrets (or set STOATFLOW_LICENCE_KEY)
 runtime:
   http: { enabled: true, port: ${HTTP_PORT:-8080} }
   metrics: { enabled: true }
@@ -53,12 +55,33 @@ runtime:
 - **`stoatflow.commit-barrier`** — self-tuning barrier cadence: `interval-ms` (500 seed),
   `min-interval-ms`/`max-interval-ms` (150/5000), `timeout-ms` (60000; **must be > interval-ms**; cascades
   to producer `transaction.timeout.ms`/`max.block.ms`/`delivery.timeout.ms`). Plus EMA/epoch-sizing knobs.
-- **`stoatflow.state`** + **`stoatflow.rocks-db`** — `state.dir`, `state.uncommitted-max-bytes` (256 MiB; KS's
-  default is 64 MiB), `state.interactive-query-isolation-level`
-  (`READ_UNCOMMITTED` default / `READ_COMMITTED` — what `store()` reads, KIP-892), `rocks-db.preset` (one block
-  cache shared by every store, memtables charged inside it: `LOW_MEMORY` 32 MiB / `DEFAULT` 128 MiB /
-  `HIGH_PERFORMANCE` 512 MiB — a budget, not a hard limit; KS gives each store its own), `rocks-db.backend` (`AUTO`/`FFM`/`JNI`),
-  `rocks-db.metrics`, `state.format-downgrade` (`refuse` default | `wipe-and-restore` — see below).
+- **`stoatflow.state`** + **`stoatflow.rocks-db`** — `state.dir`, `state.uncommitted-max-bytes` (unset: derived from
+  the heap — a quarter of the heap ceiling, 16–256 MiB, so every heap ≥ 1 GiB gets 256 MiB; an explicit value always
+  wins; KS's default is a fixed 64 MiB), `state.interactive-query-isolation-level`
+  (`READ_UNCOMMITTED` default / `READ_COMMITTED` — what `store()` reads, KIP-892), `rocks-db.memory-mb` (optional,
+  ≥ 32: pins the RocksDB pool — see **Memory** below), `rocks-db.simulated-cache.enabled` (`false`; opt-in hit-ratio
+  points at ½×/1×/2×/4× the cache size), `rocks-db.backend` (`AUTO`/`FFM`/`JNI`),
+  `rocks-db.metrics`, `state.format-downgrade` (`refuse` default | `wipe-and-restore` — see below). Per-store
+  options go through a `RocksDBConfigSetter` (`rocks-db-config-setter`); one that raises `writeBufferSize` or
+  `maxWriteBufferNumber` raises the plan's memtable bound Σ with it. A few apply on FFM only — on JNI (`AUTO` in a
+  native image) `db.walCompression`, `cf.maxWriteBufferSizeToMaintain`, `read.autoReadaheadSize` and
+  `table.prepopulateBlockCache` (block-cache prefill) are not applied, and set to a non-default value each logs one
+  WARN; `table.useRibbonFilter` falls back to Bloom.
+- **Memory — the memory plan.** RocksDB memory is not a YAML choice: the container's memory limit is the one
+  input. The image's entrypoint sizes the heap from it through a **memory profile** — `balanced` (default),
+  `state-heavy` (smaller heap, larger RocksDB pool), `heap-heavy` (in-memory stores, large suppress buffers), `lean`
+  (small, low-throughput apps: a quarter of the first GiB for the heap; 256 MiB pods stateless, 512 MiB stateful,
+  half that in a native image) — and the engine gives RocksDB what the JVM (`max(160 MiB, min(limit/4, 512 MiB))`;
+  native image `max(32 MiB, min(limit/8, 256 MiB))`), the heap (brackets floored at 64 MiB, native 48) and a headroom
+  (`max(32 MiB, 5 %)`) leave: one block cache shared by every store, every store's memtables accounted inside it,
+  plus a native reserve (`uncommitted-max-bytes` for the epoch batches, 4 MiB per database, 32 MiB per background
+  job) and a 10 % allocator slack. The profile and a fixed heap are **image settings, not YAML keys**: env
+  `STOATFLOW_MEMORY_PROFILE` / `STOATFLOW_HEAP_MB`, set at build time by the plugins' `memoryProfile` / `heapMb`
+  (see `stoatflow-project-setup`). In YAML, only `rocks-db.memory-mb` pins the pool; in code
+  `RocksDBConfig(memory = RocksDbMemory.absolute(bytes))` (Java: `new RocksDBConfig().withMemory(RocksDbMemory.absoluteMb(mb))`);
+  `RocksDBConfig.maxBackgroundJobs` / `maxOpenFiles` are nullable — `null` = from the plan (jobs: on a small pod
+  stepped down to the largest count that keeps the cache at its 32 MiB floor; a pinned value is never changed). No container limit:
+  one 256 MiB cache. Sizing the container (the memory report, `GET /memory`, the what-if) is in `stoatflow-operate`.
 - **`stoatflow.dsl`** — `store-format` (`DEFAULT` | `HEADERS`): the global default for whether DSL-materialized
   stores (tables, `KTable` operators, table-table and FK join results, aggregations) persist the processing record's `Headers`
   (KIP-1271/1285). Per-store
@@ -85,7 +108,8 @@ runtime:
   `desired-standbys`/`max-standbys`, `failover-priority`, coordination/heartbeat knobs (see
   `stoatflow-operate`).
 - **`stoatflow.kafka.{consumer,producer,restoration-consumer,admin}`** — freeform client passthrough (the
-  user-override layer of each client's merge; see `references/ks-config-mapping.md` for the per-client layers); see `references/ks-config-mapping.md`.
+  user-override layer of each client's merge; see `references/ks-config-mapping.md` for the per-client layers). Keys
+  are dotted, exactly as Kafka spells them (`group.id`, `max.poll.records`) — they reach the client as written.
 - **`stoatflow.licence`** — `key`/`file`/`environment`/`environment-class`/`service`/`verbose-banner`, plus `source`
   (`configured` default | `registry`: adopt the one licence applied to the registry topic when the app configures
   none; env `STOATFLOW_LICENCE_SOURCE`) and `registry.topic` (default `__stoatflow_licence`, history topic
@@ -95,15 +119,136 @@ runtime:
 - **`runtime.*`** — `http` (port 8080, `debug`), `metrics` (`prefix` `stoatflow`, `naming`
   `stoatflow|kafka-streams|both`, `common-tags`), `endpoints.info` (per-field toggles), `health`
   (broker/schema-registry timeouts).
-- **`logging.level`** — a map of logger → `TRACE|DEBUG|INFO|WARN|ERROR|OFF`.
+- **`logging.level`** — a map of logger → `TRACE|DEBUG|INFO|WARN|ERROR|OFF`; logger names as written
+  (`org.apache.kafka`), `root` for the root logger.
+
+## Where values come from (highest first)
+
+1. **Environment variables**
+2. **`-D` system properties**
+3. **`STOATFLOW_CONFIG_FILES` overlays** — comma-separated paths, **YAML only** (a `.properties` file fails the start:
+   `only YAML is supported: <file> (STOATFLOW_CONFIG_FILES)`); later files win; every file must exist
+4. **The bundled `application.yml`, then `application.yaml`** (`.yml` wins over `.yaml`)
+5. **The defaults**
+
+Maps merge key by key across files; a list is replaced whole by a later file. In code, `streamsConfigOverrides { … }`
+is applied last, over all of these.
+
+## Environment variables and `-D` system properties
+
+**The rule:** a key's variable is its YAML path with every `.` and `-` replaced by `_`, upper-cased:
+
+| Key | Variable |
+|---|---|
+| `stoatflow.lanes.count` | `STOATFLOW_LANES_COUNT` |
+| `stoatflow.commit-barrier.interval-ms` | `STOATFLOW_COMMIT_BARRIER_INTERVAL_MS` |
+| `stoatflow.bootstrap-servers` · `stoatflow.application-id` | `STOATFLOW_BOOTSTRAP_SERVERS` · `STOATFLOW_APPLICATION_ID` |
+| `stoatflow.state.dir` · `stoatflow.ha.mode` | `STOATFLOW_STATE_DIR` · `STOATFLOW_HA_MODE` |
+| `runtime.http.port` | `RUNTIME_HTTP_PORT` |
+| `stoatflow.licence.key` (every `stoatflow.licence.*` key alike) | `STOATFLOW_LICENCE_KEY` |
+
+StoatFlow knows every key, so it works out where each segment ends — nothing to escape.
+
+**Pass-through maps** take the rest of the name as the entry's key, in the map's style:
+
+| Map | One `_` in the entry is | Example variable → entry |
+|---|---|---|
+| `stoatflow.kafka.{consumer,producer,restoration-consumer,admin}` | `.` | `STOATFLOW_KAFKA_CONSUMER_MAX_POLL_RECORDS` → `max.poll.records` |
+| `logging.level` | `.` | `LOGGING_LEVEL_ORG_APACHE_KAFKA_CLIENTS` → `org.apache.kafka.clients`; `LOGGING_LEVEL_ROOT` |
+| `stoatflow.topology.validation` | `-` | `STOATFLOW_TOPOLOGY_VALIDATION_PRESUMED_CROSS_LANE_READ` → `presumed-cross-lane-read` |
+| `runtime.metrics.common-tags` | `_` | `RUNTIME_METRICS_COMMON_TAGS_CLUSTER_NAME` → `cluster_name` |
+
+Inside a map entry, whatever the style, `__` is a literal `_` and `___` a literal `-`:
+`STOATFLOW_KAFKA_PRODUCER_APICURIO_REGISTRY_AUTO___REGISTER` → `apicurio.registry.auto-register`. Four or more
+underscores in a row make the name unresolvable (it WARNs). Entries from variables are lower-cased: a key with
+capitals (a class-level logger such as `io.stoatflow.core.SomeClass`) goes in YAML or a `-D` property.
+
+**`-D<yaml.path>`** sets a key by its path as written: `-Dstoatflow.lanes.count=8`, `-Druntime.http.port=9090`, map
+entries verbatim (`-Dstoatflow.kafka.producer.linger.ms=5`, `-Dlogging.level.io.stoatflow.core.SomeClass=DEBUG`), a
+list index as a segment (`-Dpayments-db.hosts.1=db-2`). The JVM's own namespaces (`java.`, `user.`, `file.`,
+`http.`, `os.`, `org.apache.kafka.`, …) are never read as configuration.
+
+**Unknown names WARN once at start:** a variable under `STOATFLOW_`, `RUNTIME_` or `LOGGING_` (or the prefix of one
+of the application's sections) that names no key, with the closest valid name —
+`STOATFLOW_LANSE_COUNT … did you mean STOATFLOW_LANES_COUNT?` (`STOATFLOW_LICENSE_KEY` suggests
+`STOATFLOW_LICENCE_KEY`). A few `STOATFLOW_*` variables are settings of the loader and the images, not keys:
+`STOATFLOW_CONFIG_FILES`, `STOATFLOW_SECRETS_DIR`, `STOATFLOW_PORT`, `STOATFLOW_MEMORY_PROFILE`,
+`STOATFLOW_HEAP_MB`.
+
+## Placeholders and secrets
+
+In a string value: `${VAR}` (a system property, then an environment variable), `${VAR:-default}`, `${env:NAME}`,
+`${sys:name}`, and **`${secret:name}`** — the file `name` in the secrets directory, `STOATFLOW_SECRETS_DIR`, default
+`/run/secrets` (Docker's secrets mount; in Kubernetes mount a Secret volume there, and each key becomes a file — with
+`automountServiceAccountToken: false`, since on Debian/Ubuntu images `/var/run` is `/run` and the token's mount would
+land inside the read-only volume; StoatFlow does not call the Kubernetes API):
+
+```yaml
+stoatflow:
+  licence:
+    key: ${secret:licence}
+  kafka:
+    producer:
+      sasl.jaas.config: ${secret:jaas}
+```
+
+- File names only (`/`, `\` and `..` are refused). The content is read as UTF-8 with one trailing newline removed,
+  nothing else trimmed. Read once at start: a rotated secret takes effect at the next restart.
+- A missing or unreadable file fails the start naming the path, never the value — but only where a bound value uses
+  it; an unresolved `${VAR}` likewise. A `${prefix:…}` whose prefix nobody registered is left verbatim.
+- Values from `${secret:…}` are masked in `/config`, logs and error messages; the licence key always is.
+- `STOATFLOW_SECRETS_DIR` is a variable, not a YAML key (placeholders need it before the YAML is read). One
+  directory: mount the other secrets into it.
+- Kafka's own config providers (`${file:…}`, `${dir:…}`) are not StoatFlow placeholders: they reach the client
+  verbatim and work only when the client map names the provider (`config.providers: dir`,
+  `config.providers.dir.class: org.apache.kafka.common.config.provider.DirectoryConfigProvider`,
+  `config.providers.dir.param.allowed.paths`). A JVM started with `-Dorg.apache.kafka.automatic.config.providers=…`
+  allows only the listed provider classes. `${secret:…}` works in every value with no per-client setup — prefer it.
+
+## Typos and strict mode
+
+- A key under `stoatflow`, `runtime` or `logging` that nothing reads WARNs once with the closest key
+  (`stoatflow.lanse: … did you mean stoatflow.lanes?`). A misspelt top-level section that nothing binds WARNs at
+  start: a near-miss of `stoatflow` (`stoatflw:`) as soon as the plugins and topology code have run (its keys are
+  ignored, the bootstrap servers among them), one of `runtime` or `logging` once the application has started (a
+  section bound during the start counts); `log-ging:` binds as `logging`. The application's own sections are left
+  alone.
+- A dashed Kafka client key whose dotted form is a real client config (`group-id`) WARNs
+  `stoatflow.kafka.consumer.group-id: did you mean group.id?` — and still reaches the client as `group-id`, where it
+  does nothing. Dashed keys that are not client configs (Apicurio's `apicurio.registry.auto-register`) pass
+  silently.
+- **`stoatflow.config.strict: true`** (default `false`; or `STOATFLOW_CONFIG_STRICT=true`) fails the start on an
+  unread key or a dashed Kafka client key instead of WARNing.
+
+## The application's own configuration
+
+An application's own top-level sections (`payments-db:`, `llm:`) live in the same files and take the same sources,
+variables, `-D`, placeholders and error reporting. Bind them to a Kotlin data class or a Java record with
+`io.stoatflow:stoatflow-config` (package `io.stoatflow.config`; `stoatflow-runtime` brings it in), and hand the same
+`Configuration` to the runtime:
+
+```kotlin
+data class PaymentsDb(val url: String, val user: String, val password: Secret, val maxPoolSize: Int = 10)
+
+val configuration = Configuration.load()                        // StoatFlow's standard sources
+val db = configuration.bind<PaymentsDb>("payments-db")
+StoatFlowRuntime.fromConfig(configuration, topologyBuilder = { builder -> buildTopology(builder, db) }).start()
+```
+
+`PAYMENTS_DB_MAX_POOL_SIZE=20` or `-Dpayments-db.max-pool-size=20` overrides a key; a bind reports every problem at
+once, each with its path and origin. Java records, maps from variables (`@ConfigMapKeys`), types, validation, custom
+sources and resolvers, plugins and tests: `references/app-configuration.md`.
 
 ## Rules
 
 - **Never invent a key** — validate against the schema / `references/config-reference.md`.
 - `commit-barrier.timeout-ms` **must be greater than** `commit-barrier.interval-ms`.
-- Config precedence (highest→lowest): env vars (`__` separator) → `STOATFLOW_*` env → `STOATFLOW_CONFIG_FILES`
-  overlays → classpath `application.yml` → `application.yaml` → data-class defaults; code
-  `streamsConfigOverrides` wins last.
+- Precedence (highest first): environment variables → `-D` system properties → `STOATFLOW_CONFIG_FILES` overlays
+  (YAML only) → the bundled `application.yml` → `application.yaml` → defaults; code `streamsConfigOverrides` wins
+  last.
+- A variable is the key's path with `.` and `-` as `_`, upper-cased (`STOATFLOW_LANES_COUNT`) — never invent another
+  separator.
+- Kafka client keys are dotted (`group.id`), never dashed.
 - The website reference page is curated (not exhaustive); the **schema is authoritative** — so is
   `references/config-reference.md`.
 
@@ -111,5 +256,8 @@ runtime:
 
 - `references/config-reference.md` — the complete generated key list (type / default / description)
 - `references/ks-config-mapping.md` — Kafka Streams `Properties`/`StreamsConfig` → StoatFlow adapter
+- `references/app-configuration.md` — binding the application's own sections (Kotlin + Java), the builder, plugins
 - `references/stoatflow-primer.md`
-- Website: <https://stoatflow.io/docs/configuration> · <https://stoatflow.io/docs/reference/configuration-reference>
+- Website: <https://stoatflow.io/docs/configuration> · <https://stoatflow.io/docs/configuration/runtime-config> ·
+  <https://stoatflow.io/docs/runtime/custom-configuration> ·
+  <https://stoatflow.io/docs/reference/configuration-reference>

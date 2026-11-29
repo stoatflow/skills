@@ -32,6 +32,18 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
   `topology.validation.inherited-boundary-key-serde` = `error` (default `warn`); all three severities are
   decided at that same point, and `unresolved-…` reports nothing at ANY severity once a default key serde
   is configured (the default is then the answer).
+- **Joins and cogroups hash every input with one key serde** (A2.47): a table-table join, a stream-stream join and a
+  cogroup decide or aggregate each key on one lane. StoatFlow resolves every input to one serde — a table-table join's
+  from its left table, a stream-stream join's or cogroup's from the serde its inputs agree on, else (inputs declaring
+  different serdes) the default for all, which `unresolved-boundary-key-serde` reports. `topology.validation.stateful-merge-key-serdes`
+  (default `error`, `warn` / `off` to opt out) refuses a topology where an input would hash a key differently. It
+  fires where an input comes straight from a source topic, which keeps its `Consumed` key serde: a stream–stream join or
+  cogroup of sources whose key serdes differ, once it runs in a sub-topology of its own (one of the sources also feeds
+  another operator) — the start fails naming the operator and both serdes. Inputs agree when their key serializers are
+  of one class (`Serdes.serdeFrom(new StringSerializer(), …)` and `Serdes.String()` do); two serializer classes count as
+  different even when they write the same bytes — set the rule to `warn` for such a pair.
+  **Advice to give:** declare one key serde for every input of a join or cogroup — Kafka Streams silently misses keys
+  whose bytes differ between the inputs.
 
 - Defaults in code: `streamsConfigOverrides { defaultKeySerde(...); defaultValueSerde(...) }`; or YAML
   `stoatflow.default-key-serde` / `default-value-serde` (FQ class name, no-arg ctor only). Code wins.

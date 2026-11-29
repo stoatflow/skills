@@ -197,6 +197,20 @@ requires one, as in Kafka Streams. A split setting (`topology.sub-topology-split
 the `Properties` do not name is the one the topology was built with (`TopologyConfig`), as for a constructor given no
 config; a `StreamsConfig` passed to the driver sets both itself.
 
+## A PK inner join without `Materialized` forwards a tombstone per emptying delete (KSC-165)
+
+A table-table join decides every emission in one place per key (GA A2.47). An inner join built without `Materialized`
+keeps no state, so it cannot tell whether a key had a result: it forwards `(key, null)` for every delete that leaves
+the join empty — the second of two deletes, and a delete of a key that never joined. Kafka Streams forwards neither.
+The tombstone is a no-op for any table downstream. A driver test that asserts the exact output record list sees it;
+assert the last value per key (`readKeyValuesToMap()`), or give the join a key-value `Materialized` — its result store
+drops a tombstone for a key it does not hold, so the output is Kafka Streams' again (a versioned result store keeps
+every tombstone).
+
+A suppressed table's emission (KSC-154 amended): the buffer entry is removed **before** it is forwarded, so a join of
+two tables both derived from the suppressed one, which the driver runs inline, reads the emitted value inside the
+forward where Kafka Streams reads the prior.
+
 ## The production-fidelity caveat (retained divergence)
 
 TTD stream-time = `max(observed event-time)` with **no lag**. Production uses `BoundedOutOfOrderness(10s)`

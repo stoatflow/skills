@@ -24,11 +24,14 @@ spec:
       labels: { app: my-stream-app }
     spec:
       terminationGracePeriodSeconds: 60   # > stoatflow.shutdown.timeout-ms / 1000 (default 25s), with margin
+      automountServiceAccountToken: false # StoatFlow does not call the Kubernetes API; keeps the token mount out of /run/secrets
       containers:
         - name: app
           image: my-registry/my-stream-app:latest
           ports: [{ name: http, containerPort: 8080 }]
           env:
+            - name: STOATFLOW_STATE_DIR     # the PVC below, for any image (an io.stoatflow plugin image defaults to it)
+              value: /data/state
             - name: STOATFLOW_LICENCE_KEY
               valueFrom: { secretKeyRef: { name: stoatflow-licence, key: licence-key } }
             - name: STOATFLOW_LICENCE_ENVIRONMENT   # REQUIRED for production, enterprise and trial licences in a class they count
@@ -38,11 +41,15 @@ spec:
           readinessProbe: { httpGet: { path: /health/ready, port: http }, periodSeconds: 5,  timeoutSeconds: 3, failureThreshold: 3 }
           livenessProbe:  { httpGet: { path: /health/live,  port: http }, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
           startupProbe:   { httpGet: { path: /health/ready, port: http }, periodSeconds: 10, failureThreshold: 60 }  # ~10 min for restore
-          resources:                # requests == limits → Guaranteed QoS
+          resources:                # requests == limits → Guaranteed QoS; the memory plan splits this limit
             requests: { cpu: "16", memory: 64Gi }
             limits:   { cpu: "16", memory: 64Gi }
           volumeMounts:
-            - { name: state, mountPath: /var/lib/stoatflow/state }
+            - { name: state, mountPath: /data/state }          # STOATFLOW_STATE_DIR above
+            - { name: secrets, mountPath: /run/secrets, readOnly: true }   # read by ${secret:<key>}
+      volumes:
+        - name: secrets
+          secret: { secretName: my-stream-app-secrets }        # each key becomes a file, e.g. jaas, db-password
   volumeClaimTemplates:
     - metadata: { name: state }
       spec:
@@ -56,11 +63,72 @@ spec:
   replace the entrypoint, flags and heap sizing included. Images built before 1.0.0-rc.5 had no command at all and
   exited at start (see the project-setup skill's docker reference for the workaround).
 - Point `stoatflow.state.dir` at the mounted PVC. State is durable but **not authoritative** (changelog is
-  the source of truth) — the PVC changes restart *speed* (delta restore), not correctness.
+  the source of truth) — the PVC changes restart *speed* (delta restore), not correctness. An image the
+  `io.stoatflow` Gradle or Maven plugin built already points it at its `stateDir` (default `/data/state`, through the
+  image's `STOATFLOW_STATE_DIR`, which like every variable wins over the YAML): mount the PVC there, or use another
+  path by setting the plugin's `stateDir`, or `STOATFLOW_STATE_DIR` in the container's `env` (it replaces the image's
+  value).
 - `/health/ready` returns 503 until restoration completes; verify with
   `kubectl rollout status statefulset/my-stream-app`.
 - Rough sizing: Light 4 cores / 8 GiB / 20 GiB SSD · Medium 16 / 64 GiB / 100 GiB · Heavy 32 / 128 GiB /
-  500 GiB NVMe. Requests == limits for Guaranteed QoS.
+  500 GiB NVMe. Then size against the memory report (`GET /memory`; the operate skill's tuning reference → Sizing
+  memory).
+- **The memory limit drives the memory plan.** The entrypoint sizes `-Xmx` from it through the memory profile
+  (`STOATFLOW_MEMORY_PROFILE` env: `balanced` default, `state-heavy`, `heap-heavy`, `lean`; or a fixed
+  `STOATFLOW_HEAP_MB`), and the engine gives RocksDB what the JVM, the heap and a headroom leave. Set the limit, never
+  `-Xmx` via `JAVA_TOOL_OPTIONS`. No memory limit → no plan (one 256 MiB cache).
+- **Smallest pods** (small, low-rate apps, `lean` profile): 256 MiB stateless / 512 MiB stateful on the JVM; 128 /
+  256 MiB as a native image, the better fit at 256 MiB and below. The stateful size holds an app with a few stores
+  (each adds 16 MiB × 2 of memtables to Σ); the plan WARNs when Σ exceeds the cache — the worst case, never approached
+  in the measurements (under 40 % of Σ steady, ~25 % in a catch-up) — and many stores want a larger pod. Below these
+  limits the engine WARNs at start.
+- **Memory requests == limits** (Guaranteed QoS): the plan fills the limit — the block cache grows to what the
+  container leaves it — so a pod scheduled on a smaller request can be evicted or OOM-killed under node pressure.
+- **Never put the state directory on an `emptyDir` with `medium: Memory`:** tmpfs bytes count against the memory
+  limit and the plan does not reserve them; the engine WARNs at start.
+- **One JVM per container.** The plan is per process: several JVMs in one cgroup (a sidecar JVM, CI test forks) each
+  plan against the whole limit. Not corrected — the `container` verdict (`GET /memory`, cgroup anonymous memory)
+  shows the overcommit.
+
+### Configuration in the pod
+
+- **Variables** override any key: its YAML path with every `.` and `-` as `_`, upper-cased — `STOATFLOW_LANES_COUNT`,
+  `STOATFLOW_COMMIT_BARRIER_INTERVAL_MS`, `STOATFLOW_HA_MODE`, `RUNTIME_HTTP_PORT`,
+  `STOATFLOW_KAFKA_CONSUMER_MAX_POLL_RECORDS`, `LOGGING_LEVEL_ORG_APACHE_KAFKA_CLIENTS`, and the application's own
+  sections alike (`PAYMENTS_DB_MAX_POOL_SIZE`). They win over `-D` properties, overlays and the bundled YAML. The
+  map rules and escapes are in the stoatflow-configure skill.
+- **Service links are skipped.** The variables Kubernetes injects for every Service in the namespace (`X_SERVICE_HOST`,
+  `X_SERVICE_PORT`, `X_SERVICE_PORT_<name>`, `X_PORT_<n>_<PROTO>…`, a bare `X_PORT=tcp://…`) never count as
+  configuration, so a Service named `runtime-http` does not break `RUNTIME_HTTP_PORT`; a `RUNTIME_HTTP_PORT=9090` you
+  set is kept. `enableServiceLinks: false` is not needed.
+- **Secrets as files.** Mount a Secret volume at `/run/secrets` (the default of `STOATFLOW_SECRETS_DIR`, as in the
+  manifest above); each key becomes a file that `${secret:<key>}` reads. Kubernetes mounts the service-account token
+  at `/var/run/secrets/kubernetes.io/serviceaccount`, and in Debian- and Ubuntu-based images `/var/run` links to `/run`:
+  set `automountServiceAccountToken: false` (StoatFlow does not call the Kubernetes API), or mount the Secret elsewhere
+  and point `STOATFLOW_SECRETS_DIR` at it:
+
+  ```yaml
+  stoatflow:
+    licence:
+      key: ${secret:licence}
+    kafka:
+      producer:
+        sasl.jaas.config: ${secret:jaas}
+  ```
+
+  One directory: mount the other Secrets into it. A missing file fails the start naming the path, never the value. A
+  Secret is read once at start — a rotated one takes effect at the next restart. Its values are masked in `/config`
+  and logs.
+- **Overlays.** A ConfigMap mounted as files and named in `STOATFLOW_CONFIG_FILES` (comma-separated, YAML only,
+  later files win, every file must exist) is laid over the bundled `application.yaml`.
+- **Unknown names WARN at each start**, with the closest valid name (`STOATFLOW_LANSE_COUNT … did you mean
+  STOATFLOW_LANES_COUNT?`): any variable under `STOATFLOW_`, `RUNTIME_` or `LOGGING_` that names no key. A ConfigMap
+  shared with other tools (`envFrom` carrying Spring's `LOGGING_CONFIG`, say) WARNs the same way each start — give
+  the application its own ConfigMap so a real typo stands out.
+- **`/config`** shows StoatFlow's sections and the application's own sections bound through the runtime's
+  configuration, with `Secret` fields, `${secret:…}` values (under any key) and keys whose name contains `password`,
+  `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` masked (the whole value
+  under such a key, a list or map included), and a URL's `user:password@` stripped.
 
 ### Licence registry topics
 

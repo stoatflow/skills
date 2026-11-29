@@ -44,6 +44,12 @@ StatefulSet rollout already gives the guarantee.) Full manifest in
 - **One instance per state directory:** a store directory whose RocksDB lock another open holds fails the start, naming
   the store and the likely holder (a second instance, or a store an earlier engine left open — a process restart
   releases it); nothing is deleted.
+- **RocksDB native library version:** an app with a RocksDB store logs `RocksDB native library <version>` at start and
+  refuses to start on RocksDB older than 11.8.0 with an error naming the version found — older libraries lack native
+  functions StoatFlow uses, and on 11.1.0–11.5.x closing a read-only database can delete a live store's newest files,
+  the look the startup checks take. Nothing is opened;
+  the fix is the dependency: let the StoatFlow BOM manage `org.rocksdb:rocksdbjni` (11.8.1). With Maven a nearer
+  `rocksdbjni` declaration wins over the BOM — `mvn dependency:tree -Dincludes=org.rocksdb` shows which one.
 - **Don't flip a KTable's restoration source in place:** turning `ktable.auto-reuse-source-topics` off, or pinning a
   table that restores from its source topic to a changelog, fails the start when the table's local state holds
   source-topic offsets; the switch needs a rebuild (reset the group on the source topic to the earliest offset, delete
@@ -52,7 +58,15 @@ StatefulSet rollout already gives the guarantee.) Full manifest in
   `Describe` on the group, no warning without it) — act on it with the same rebuild.
 - **Shutdown:** `terminationGracePeriodSeconds` ≥ `stoatflow.shutdown.timeout-ms` / 1000 (default 25 s) with
   margin (e.g. 60). SIGTERM → graceful drain.
-- **Licence:** inject `STOATFLOW_LICENCE_KEY` from a `Secret` (verified offline at `start()`; only usage reporting
+- **Configuration in the pod** (details in references/kubernetes-and-ha.md): an environment variable overrides any
+  key — its YAML path with `.` and `-` as `_`, upper-cased (`STOATFLOW_LANES_COUNT`, `RUNTIME_HTTP_PORT`,
+  `STOATFLOW_KAFKA_CONSUMER_MAX_POLL_RECORDS`) — and wins over `-D`, overlays and the bundled YAML. Kubernetes
+  service-link variables are skipped (no `enableServiceLinks: false` needed). Mount a Secret volume at `/run/secrets`
+  and reference its keys as `${secret:<key>}`. Overlay files go in `STOATFLOW_CONFIG_FILES` (YAML only). A variable
+  under `STOATFLOW_`, `RUNTIME_` or `LOGGING_` that names no key WARNs at each start with the closest valid name — a
+  typo, or a ConfigMap shared with other tools.
+- **Licence:** inject `STOATFLOW_LICENCE_KEY` from a `Secret`, or mount the Secret at `/run/secrets` and set
+  `stoatflow.licence.key: ${secret:licence}` (verified offline at `start()`; never shown by `/config` or logs; only usage reporting
   — on by default for a trial — sends anything, to `licensing.stoatflow.io`);
   production, enterprise and trial licences **require** `STOATFLOW_LICENCE_ENVIRONMENT`; declare
   `STOATFLOW_LICENCE_ENVIRONMENT_CLASS` (`production` default, `staging`, `development`, `other`). Every instance
@@ -74,7 +88,8 @@ StatefulSet rollout already gives the guarantee.) Full manifest in
 The runtime serves an HTTP surface on `0.0.0.0:8080` by default (`runtime.http`). Expose only
 `/health/live` + `/health/ready` publicly; keep the rest in-cluster.
 
-- **Health:** `/health/live`, `/health/ready` · **Introspection:** `/info`, `/config` (masked),
+- **Health:** `/health/live`, `/health/ready` · **Introspection:** `/info`, `/config` (masked; StoatFlow's sections
+  plus the application's own bound sections),
   `/topology`(+`/ks`,`/compiled`), `/state`, `/consumer`, `/offsets`, `/watermarks`, `/licence`, `/licence/usage` ·
   **Control:** `POST /pause`, `POST /unpause` · **HA** (only when `ha.mode != off`): `/ha/status`,
   `POST /ha/{switch,promote,demote}` · **Diagnostics** (`runtime.http.debug.enabled`): `/debug/threads`,
@@ -103,10 +118,27 @@ reference for the full behaviour and the embedded-`:core` caveat.
   references/tuning.md → Goal recipes.
 - **Commit cadence self-tunes** between `commit-barrier.min-interval-ms` / `max-interval-ms` — you set the
   bounds, not the exact interval. `commit-barrier.timeout-ms` is a safety bound, not a cadence knob.
-- **Memory:** `stoatflow.state.uncommitted-max-bytes` (256 MiB — fires an early `MEMORY_PRESSURE` commit; under
-  exactly-once it also counts the output held back during a commit, `stoatflow.eos.send.buffer.bytes`);
-  `stoatflow.rocks-db.preset` (the shared block cache, memtables charged inside it: `LOW_MEMORY` 32 MiB / `DEFAULT`
-  128 MiB / `HIGH_PERFORMANCE` 512 MiB; the image's `STOATFLOW_ROCKSDB_MB` reservation does not follow it).
+- **Memory — size the container, not the heap.** The container's memory limit is the one input (RocksDB memory is
+  not a YAML choice): the image's entrypoint sizes `-Xmx` through a memory profile (`STOATFLOW_MEMORY_PROFILE` = `balanced`
+  default | `state-heavy` | `heap-heavy` | `lean`; or a fixed `STOATFLOW_HEAP_MB`), and the engine gives RocksDB what
+  the JVM, the heap and a headroom leave — one shared block cache with every store's memtables accounted inside it,
+  plus a native reserve. Read the start-up `Memory plan: …` line. `stoatflow.state.uncommitted-max-bytes` (unset: a
+  quarter of the heap, 16–256 MiB — 256 MiB on every heap ≥ 1 GiB; fires an early `MEMORY_PRESSURE` commit; under
+  exactly-once it also counts the output held back during a commit, `stoatflow.eos.send.buffer.bytes`) is held on the
+  heap **and** reserved again beside the cache.
+- **Small pods:** the `lean` profile — the smallest documented pods are 256 MiB (stateless) / 512 MiB (stateful, a few stores) on
+  the JVM, 128 / 256 MiB as a native image (recommended at 256 MiB and below); below them the plan WARNs. Measured at
+  ~50 records/s: JVM 160–215 MiB resident, native 16–55 MiB. G1 stays; optional G1 trims are not defaults.
+  references/tuning.md → Small pods.
+- **Sizing memory:** `GET /memory` gives a verdict per pool (`heap`, `block-cache`, `memtables`, `native-residue`,
+  `container`: oversized / comfortable / tight / starved), `fitsMib` (the smallest limit that holds what each pool
+  uses) and a profile hint; `GET /memory/what-if?limit= | cache= | heap= [&profile=]` answers what another size would
+  give, changing nothing. Two workflows — **by limit** (generous limit, representative load with a restart and
+  restore, read the verdicts, then squeeze ~15 % at a time) and **by cache** (pick the cache from measured or
+  simulated hit ratios, pin `stoatflow.rocks-db.memory-mb`, ask `?cache=` for the limit). Never size from cache usage
+  alone: a full LRU cache reads the same at 1 GiB and 4 GiB. Trade the cache, never the container: a tight cache
+  costs latency, a tight container restarts. Starting sizes, how long to observe, alerts and logs: references/tuning.md
+  → Sizing memory (the website's Operating → Right-sizing memory page).
 
 ## Store-format downgrade (record headers turned off)
 
@@ -203,6 +235,7 @@ stop dispatch for every source — shorten the punctuator's store part or move t
       record read as version 1.
 - [ ] Upgrades roll forward; a rollback is bounded by the newest build whose records a store holds.
 - [ ] Processing guarantee chosen on purpose; downstream consumers match.
+- [ ] Startup log free of unknown-variable / unread-key WARNs (each names the closest valid key).
 - [ ] Licence injected as a secret; readiness wired to licence health; renewal before expiry; registry topic ACLs
   granted and `stoatflow_licence_registry_available` watched.
 - [ ] `/health/ready` (readiness) + `/health/live` (liveness) + a generous `startupProbe`.
@@ -212,7 +245,11 @@ stop dispatch for every source — shorten the punctuator's store part or move t
       `TopicNameExtractor` picks per record are not checked — create those too.
 - [ ] Exception + deserialization handlers chosen; DLQ monitored.
 - [ ] Resources sized (CPU/memory for one process; lane count checked against the load — the default is
-  2 per sub-topology up to 11 cores); `-XX:+UseG1GC`.
+  2 per sub-topology up to 11 cores); `-XX:+UseG1GC`. Memory **requests equal to limits**; the state directory not
+  on an `emptyDir` with `medium: Memory`.
+- [ ] Memory verified under load (daily peak, a restart, a restore): the **container** verdict `comfortable`, no pool
+  `starved` (a starved block cache only by choice), the **native residue** (`stoatflow.memory.native.unaccounted.bytes`)
+  no worse than `tight` and not growing, no `memory.high`/`oom` event; no unaccepted memory-plan WARN at start.
 
 ## See also
 

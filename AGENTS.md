@@ -1,6 +1,6 @@
 # StoatFlow — rules for AI coding assistants
 
-> **Targets StoatFlow 1.0.0-rc.6 (Kafka Streams 4.4 API surface).** Pre-GA — pin the matching
+> **Targets StoatFlow 1.0.0-rc.7 (Kafka Streams 4.4 API surface).** Pre-GA — pin the matching
 > release of this file if your StoatFlow version differs.
 
 StoatFlow is a JVM stream-processing library that is **source-compatible with Kafka Streams 4.4 via an
@@ -14,7 +14,7 @@ pack; the full skills carry depth.)
   `org.apache.kafka.common.*` / `org.apache.kafka.clients.*` (serdes, `Headers`, `ConsumerRecord`) are
   unchanged.
 - **NEVER** add a `kafka-streams` dependency — StoatFlow depends only on **`kafka-clients`**. The artifact
-  is `io.stoatflow:stoatflow-core` (+ `-runtime`, `-test-utils`, `-test-runtime`).
+  is `io.stoatflow:stoatflow-core` (+ `-runtime`, `-config`, `-test-utils`, `-test-runtime`).
 - **NEVER** scale with `replicas: N` — StoatFlow runs as **exactly one active instance**. Scale with
   **lanes** (`withNumberOfLanes`, config) and vertically; use **HA active/standby** (`ha.mode`) for
   availability. A second active instance corrupts state.
@@ -82,6 +82,15 @@ Mis-routed by the blind swap (fix by hand / the OpenRewrite recipe fixes them): 
   (79-key KS overlap).
 - **Do not invent config keys** — validate against the schema:
   `https://stoatflow.io/schemas/stoatflow-config-schema.json`.
+- Overrides, highest first: environment variables → `-D<yaml.path>` system properties → `STOATFLOW_CONFIG_FILES`
+  overlays (YAML only) → the bundled `application.yaml`. A variable is the key's YAML path with every `.` and `-` as
+  `_`, upper-cased: `stoatflow.lanes.count` → `STOATFLOW_LANES_COUNT`, `runtime.http.port` → `RUNTIME_HTTP_PORT`,
+  `stoatflow.kafka.consumer.max.poll.records` → `STOATFLOW_KAFKA_CONSUMER_MAX_POLL_RECORDS`. Kafka client keys are
+  dotted in YAML (`group.id`, never `group-id`). Secrets: `${secret:name}` reads the file `name` in `/run/secrets`
+  (`STOATFLOW_SECRETS_DIR`).
+- The application's own sections (`payments-db:`) bind to a data class or record with `io.stoatflow.config`:
+  `val configuration = Configuration.load(); val db = configuration.bind<PaymentsDb>("payments-db")`, then
+  `StoatFlowRuntime.fromConfig(configuration, topologyBuilder = { … })`. Secrets as `Secret` fields.
 - Processing guarantee: `stoatflow.processing-guarantee: exactly_once | at_least_once` (default
   `exactly_once`). Lanes: `stoatflow.lanes.count` (default `max(2, CPU cores / 4)` per sub-topology, on
   `PLATFORM` threads), or `withNumberOfLanes(n)` for one sub-topology; many lanes plus `lanes.thread-type: VIRTUAL`
@@ -105,9 +114,9 @@ dependencyResolutionManagement {
 }
 // build.gradle.kts
 dependencies {
-  implementation("io.stoatflow:stoatflow-runtime:1.0.0-rc.6")   // batteries-included (pulls -core)
-  // implementation("io.stoatflow:stoatflow-core:1.0.0-rc.6")   // DSL/engine only
-  // testImplementation("io.stoatflow:stoatflow-test-utils:1.0.0-rc.6")
+  implementation("io.stoatflow:stoatflow-runtime:1.0.0-rc.7")   // batteries-included (pulls -core)
+  // implementation("io.stoatflow:stoatflow-core:1.0.0-rc.7")   // DSL/engine only
+  // testImplementation("io.stoatflow:stoatflow-test-utils:1.0.0-rc.7")
 }
 ```
 

@@ -87,7 +87,9 @@ val counts: KTable<String, Long> =
 - `AutoOffsetReset.earliest()/.latest()/.none()/.byDuration(d)` (KIP-1106)
 - `StreamPartitioner<K,V>` (KIP-837): returns `Optional<Set<Integer>>` — empty = default, single = route, empty
   set = drop (counted as `dropped.records{reason=empty_partition_set}`, WARN once a minute per topic; sink and
-  `repartition()`, every dispatch mode), multiple = multicast **on sinks only**. Lives in `topology/`. KS 4.4 shape (KIP-1321): StoatFlow calls
+  `repartition()` — whatever follows it, a sink straight after it included; a `repartition()` feeding several
+  branches asks and counts once per branch, KS once — every dispatch mode), multiple =
+  multicast **on sinks only** (a `repartition()` partitioner's multicast throws, also when a sink follows it). Lives in `topology/`. KS 4.4 shape (KIP-1321): StoatFlow calls
   the default `partitions(topic,key,value,headers,numPartitions)` with the record's headers; override it in a
   **class** to route by headers. The 4-arg `(topic,key,value,numPartitions)` stays the single abstract method (a
   lambda still works, never sees headers, and gets a deprecated-for-removal warning). On `repartition()`

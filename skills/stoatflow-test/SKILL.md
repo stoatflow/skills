@@ -74,7 +74,11 @@ driver.close()
   The getters read the latest writes whatever `interactive-query-isolation-level` says; call
   `readOnly(IsolationLevel.READ_COMMITTED)` on the returned store to read what the last commit (`commitBarrier()`,
   or each `pipeInput` under the default per-pipe commit) made durable. Every store commits, window and session stores
-  included, so their retention expires old windows and sessions as in production. Versioned stores run in memory in the driver,
+  included, so their retention expires old windows and sessions as in production — one advance behind the watermark
+  (up to what the previous advance flushed; with a barrier-gated flush — `untilBarrier`, `emit.mode = on-barrier` — or
+  timers, no further than the last barrier's watermark, so a manual-mode test of those calls `commitBarrier()`), and a
+  write for a window or session already past retention is not kept (`dropped.records` reason
+  `expired_window` / `expired_session`; the driver's in-memory stores keep exactly retention, per entry). Versioned stores run in memory in the driver,
   so `READ_COMMITTED` on one reads live (with a WARN) — a test cannot show it for a versioned store.
 - `TestRecord(key, value, headers, timestamp)` — KS positional order; the timestamp is unset by default, and
   `pipeInput(record)` then takes the input topic's current time (KS parity). Any timestamp but `Long.MIN_VALUE` is
@@ -107,6 +111,9 @@ close).
   `TopologyConfig` that sets the key checks in `build()`, as KS's does, so a driver over it refuses too. Unset, the
   driver does not check (the application does by default). Set it to `true` in a test to catch a topology that would
   refuse to start.
+- **A `KTable` inner join built without `Materialized`** (KSC-165) forwards a `(key, null)` tombstone for every delete
+  that leaves the join empty — also for a key that never had a result, where Kafka Streams forwards none. A test that
+  asserts the exact output sees it; read the output as a table (last value per key) or materialize the join in a key-value store.
 - **`advanceWatermark`** is lenient by default (a backward request leaves the watermark where it is, and fires only
   the event-time timers already due); strict (forward-only throw) under manual mode.
 - **Negative event times are data** (KSC-138), as in production: windows near 0 are floor-aligned, so a KS-shaped
@@ -186,13 +193,37 @@ The TTD is a **fidelity approximation**, not the engine:
 
 ## Config-driven tests (StoatFlowTestDriver)
 
-`StoatFlowTestDriver.fromConfig(topologyBuilder, overrides?)` (from `:stoatflow-test-runtime`) loads the
-same `application.yaml` your runtime uses (via Hoplite + `ConfigMapper`) and returns a `TopologyTestDriver`
-— so a test exercises the real merged config, default serdes, DSL store format and store type
-(`stoatflow.dsl.store-suppliers-class`). A plain `TopologyTestDriver` applies `dsl.store.suppliers.class` /
-`default.dsl.store` from its `StreamsConfig` the same way: every store the topology leaves to the default takes it,
-then the driver keeps every store in memory (an LRU map a custom store type returns stays an LRU map). Java overloads take a
-`BiConsumer`/`Consumer`.
+`StoatFlowTestDriver.fromConfig(topologyBuilder = { builder, config -> … }[, configOverrides = { … }])` (from
+`:stoatflow-test-runtime`) loads what
+the application loads — the bundled `application.yaml` (a test resource of the same name shadows main's), the
+`STOATFLOW_CONFIG_FILES` overlays, `-D` system properties and environment variables — and returns a
+`TopologyTestDriver`, so a test exercises the real merged config, default serdes, DSL store format and store type
+(`stoatflow.dsl.store-suppliers-class`). `stoatflow.application-id` defaults to `stoatflow-test` for every
+configuration the driver binds, its own or one a test passes (Kafka Streams' driver supplies a missing
+`application.id` likewise). A malformed value
+fails the test with the error the application would fail to start with (every problem listed, each with its path and
+origin).
+
+To set variables or properties for one test — no forked JVM — build the `Configuration` yourself and pass it first;
+`withEnvironment` / `withSystemProperties` replace the process's own, so the test is hermetic:
+
+```kotlin
+val configuration = Configuration.builder()                    // io.stoatflow.config
+    .withEnvironment(mapOf("STOATFLOW_LANES_COUNT" to "4"))
+    .withSystemProperties(mapOf("stoatflow.processing-guarantee" to "at_least_once"))
+    .load()
+val driver = StoatFlowTestDriver.fromConfig(configuration, topologyBuilder = { builder, _ -> buildTopology(builder) })
+```
+
+Bind the application's own sections from the same `Configuration` (`configuration.bind<PaymentsDb>("payments-db")`)
+to build the topology with them. A `Configuration` without a `stoatflow` section runs the driver on the defaults,
+its variables and `-D` properties applied.
+Java overloads take a `BiConsumer`/`Consumer`. The `test.driver.*` keys belong to the `TopologyTestDriver`'s own
+config, not to `application.yaml`, environment variables or `-D`.
+
+A plain `TopologyTestDriver` applies `dsl.store.suppliers.class` / `default.dsl.store` from its `StreamsConfig` the
+same way: every store the topology leaves to the default takes it, then the driver keeps every store in memory (an LRU
+map a custom store type returns stays an LRU map).
 
 ## Integration testing (a pattern — references/integration-testing.md)
 
