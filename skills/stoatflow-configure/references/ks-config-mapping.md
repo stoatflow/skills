@@ -128,7 +128,8 @@ stoatflow:
 **StoatFlow framework defaults (overridable — Layer 2):**
 
 - Consumer: `max.poll.records` 500, `fetch.max.bytes` 50 MiB, `max.partition.fetch.bytes` 10 MiB (Kafka 1
-  MiB), `auto.offset.reset` `earliest` (matches KS; while a source has its own `Consumed` reset policy — a
+  MiB; with the heap plan on, the default, both are sized from the heap instead, below every user layer),
+  `auto.offset.reset` `earliest` (matches KS; while a source has its own `Consumed` reset policy — a
   `globalTable` always — the consumer runs `none` and StoatFlow resets a partition it cannot position, no committed
   offset or one out of range, by the source's policy, else this value, as KS's `StreamThread` does; a log truncated by
   an unclean leader election resumes at the divergence point, never reset),
@@ -138,7 +139,8 @@ stoatflow:
   ADR-143; overriding to an eager assignor logs a startup WARN). Conditional: a topology with a pattern
   source — `stream(Pattern)` or Processor-API `addSource(…, Pattern)` — sets `metadata.max.age.ms` 30 s (Kafka
   5 min) unless you set it; `/config` shows the effective value.
-- Producer: `batch.size` 256 KiB, `linger.ms` 20, `retry.backoff.ms` 50, `buffer.memory` 256 MiB,
+- Producer: `batch.size` 256 KiB, `linger.ms` 20, `retry.backoff.ms` 50, `buffer.memory` 256 MiB (the heap plan sizes
+  `batch.size` and `buffer.memory` from the heap instead, below every user layer),
   `enable.idempotence` true, `acks` all, `max.in.flight.requests.per.connection` 5, `compression.type` zstd
   (KS sets no codec; outputs, changelogs and dead letters all go through this producer).
 

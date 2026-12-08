@@ -518,7 +518,7 @@ What a wrapper can do, by node kind:
 | `init`/watermark/suppress-flush/restore callbacks on DSL nodes | not routed through the wrapper; a DSL-node decorator's context also cannot `schedule()` / `timerService()` (both throw). `onTimer` is NOT bypassed — keyed timers exist only on Processor-API nodes, which Layer 1 wraps in full |
 | `addGlobalStore` / `addReadOnlyStateStore` state-update suppliers, engine-synthetic nodes | not wrapped (KS parity) |
 
-Three gotchas: the returned supplier's **`get()` runs once per lane** (not once per task; plus once for a PAPI node's
+Three gotchas, plus a node count: the returned supplier's **`get()` runs once per lane** (not once per task; plus once for a PAPI node's
 punctuator instance), so decorator instance fields are lane-scoped — put cross-lane aggregation on the thread-safe
 wrapper object; **node names are StoatFlow's** (`mapValues-0`, `process-0`, your `Named`), not KS's
 `KSTREAM-…-0000000001`, so a ported name-matching wrapper compiles and matches nothing; and **a decorator must never
@@ -526,7 +526,11 @@ forward from `process()` of an emit-final node** — an `OnWindowClose` windowed
 aggregation, an `untilWindowCloses` suppress, a strict `untilTimeLimit` suppress. Those nodes emit only when a window
 closes or a suppression ends; the first such forward fails with an error naming the wrapper and the node, never offered
 to the processing handler, and the app stops (KSC-161; Kafka Streams allows it). Decorating, observing and timing them
-is fine. Zero overhead when the key is unset.
+is fine. The node count: **a PK table-table join built without `Materialized` has one node more than in KS** —
+`<join name>-result`, behind its merge, forwarding the result unchanged (or writing it to `<join name>-result-store`
+once an `untilTimeLimit` / `untilWindowCloses` `suppress` or an FK join gives the result a store) — and the wrapper wraps it like any DSL node, so it sees one
+node more per such join (KSC-165); `describe()` leaves it out until it holds a store. Zero overhead when the key is
+unset.
 
 ## Scheduled sources (🆕 no KS equivalent)
 

@@ -68,8 +68,9 @@ spec:
   image's `STOATFLOW_STATE_DIR`, which like every variable wins over the YAML): mount the PVC there, or use another
   path by setting the plugin's `stateDir`, or `STOATFLOW_STATE_DIR` in the container's `env` (it replaces the image's
   value).
-- `/health/ready` returns 503 until restoration completes; verify with
-  `kubectl rollout status statefulset/my-stream-app`.
+- `/health/ready` returns 503 until restoration completes — and, when a join-result store (`<join>-result-store`,
+  `<groupBy>-contribution-store`; SKILL.md → Join-result stores) is new and empty, until the engine has seeded it from
+  the join's inputs; verify with `kubectl rollout status statefulset/my-stream-app`. Size the `startupProbe` for both.
 - Rough sizing: Light 4 cores / 8 GiB / 20 GiB SSD · Medium 16 / 64 GiB / 100 GiB · Heavy 32 / 128 GiB /
   500 GiB NVMe. Then size against the memory report (`GET /memory`; the operate skill's tuning reference → Sizing
   memory).
@@ -214,6 +215,20 @@ only the removed records carried are gone from it. A promotion, a cold start and
 table exactly to the offset processing resumes from, so a `groupBy` over it stays exact across a failover (GA A2.37);
 a cold start and an in-place restart bring every other store to its changelog's end read after the producer fence,
 so a commit the previous run was completing when it crashed is never missed (GA A2.38).
+
+**Join-result stores are seeded in the activation, never on a standby.** A primary-key join result store or a
+`groupBy` memory (`<join>-result-store`, `<groupBy>-contribution-store`) that is still empty after the activation's
+catch-up while the join's inputs hold data — the first activation after such a store was added, or a migration from
+Kafka Streams under HA — is filled from the inputs in the promotion's activation, after the fence and before
+processing: that activation takes that much longer. Not filled: a memory whose aggregations are new and empty too (a
+`groupBy` added to a running app counts each key from its first update). The seed's record replicates with the store,
+so a standby that caught up does not seed again at a later failover. It commits a slice each time its uncommitted
+state reaches `state.uncommitted-max-bytes` (checked after each write: one large entry can pass it); a promotion
+stopped mid-seed resumes on the next pod to promote, and a pod superseded mid-seed stands down. A standby
+replicates the seeded changelog like any other. A failure in
+the seed (the joiner, the selector or a serde; the error names the store and the step, and the key when the step was one key's) fails the promotion
+whatever the processing handler, and the pod self-terminates to `ERROR`; the next pod to promote fails the same way.
+Fix the code and redeploy, or reset the application.
 
 ### Application faults under HA
 

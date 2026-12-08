@@ -199,8 +199,32 @@ GlobalKTable joins only: `ValueJoinerWithStreamAndMappedKey<K,GK,V,GV,VR> = (str
 - **Table-table:** `left.join(right, joiner, Named?, Materialized?)` / `leftJoin` / `outerJoin` — re-emits on either
   side's update; tombstone-aware. Every join reads a table through its **value getter**, as KS does: a source or
   materialized table, a `filter` / `mapValues` / `transformValues` without `Materialized` (KSC-143), a suppressed table,
-  a windowed aggregation (KSC-142). Only a join result built without `Materialized`, and a table derived from one,
-  cannot be read — materialize it. A `transformValues` table read this way runs `transform()` on every lookup, in a
+  a windowed aggregation (KSC-142), and another join's result built without `Materialized`: a **primary-key** result is
+  computed from both its tables on every read (its joiner runs per lookup); a **foreign-key** result is **computed on
+  read too, by default** (left row by key → extractor → right row → joiner, through every store-less FK level; no store,
+  no changelog, nothing to restore — the extractor and joiner run per lookup, so keep them pure; a reader sees the newer
+  of the two rows' timestamps, where KS reads the stored one). It gets a store of its own **on demand** —
+  `<join name>-result-store` (KS: `KTABLE-FK-JOIN-OUTPUT-STATE-STORE-<n>`) — once an operator needs its old values
+  (`groupBy`, `toChangeStream`, `suppress`, a PK join's outer side, an FK join's left table), and on every read under
+  `stoatflow.fk-join.result-reads: materialize` (KS's layout: cheaper lookups in deep lookup-heavy chains, one changelog
+  record per result change); decided at `build()` whatever the DSL order — the setting reaches a core-API builder only
+  through `StreamsBuilder(TopologyConfig(config))`. The store's values use `default.value.serde` (a result of another
+  type fails its first update, naming the store — set the default or a `Materialized` with a value serde). A primary-key result built without `Materialized` keeps
+  **no state**: a join over it forwards a tombstone for each delete of that side (a left/outer join re-forwards its
+  unchanged result) where KS forwards none (KSC-165). The three uses that need its old values all **run**, as in KS
+  (KSC-166): a prior-capturing `suppress` (`untilTimeLimit`, `untilWindowCloses` — and reading that suppressed table)
+  or an FK join with it as the **left** table gives it a store on demand, `<join name>-result-store` (named by the
+  join's `Named.as`; the store `Materialized.with(...)` creates; values under `default.value.serde`, a mismatch failing
+  the first write — once it exists a PK join over it decides with real old values, and the join's own output loses the
+  KSC-165 tombstones); a `groupBy` over it (or over a store-less `filter`/`mapValues`/`transformValues` of it) keeps
+  its own **memory** instead, `<groupBy name>-contribution-store` (`Grouped.as`): each source key's last grouping key
+  and mapped value, under the `Grouped` serdes (else the grouping-key serde and `default.value.serde`) — no serde for
+  the join result, as in KS. Reads, a PK join over it and a stream-table join never create a store: reads stay
+  computed, `queryableStoreName()` stays `null`. A new, empty store or memory is filled once from the join's inputs at
+  start, before RUNNING — not a memory beside a new aggregation, never in `TopologyTestDriver` — and any failure there
+  fails the start whatever the processing handler (`serdes-state-stores.md` → Store names). A `groupBy` over a
+  self-join of such a result counts each update once and retracts on a delete (KS: twice, never retracted). A `transformValues`
+  table read this way runs `transform()` on every lookup, in a
   second transformer instance — one per reading thread, created and initialised once and reused — whose context
   reports the looked-up key and value timestamp; a `schedule()` in its `init()` is ignored (WARN), and `transform()`
   should not write stores, since every lookup writes again.

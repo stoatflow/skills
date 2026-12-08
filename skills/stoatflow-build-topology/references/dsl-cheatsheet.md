@@ -47,8 +47,11 @@ Java SAM types: `ValueMapper`, `ValueMapperWithKey`, `KeyValueMapper`, `Predicat
 
 - `KStream.groupByKey(Grouped?)` → `KGroupedStream` (no re-key)
 - `KStream.groupBy(selector, Grouped?)` → `KGroupedStream` (key-changing; selector `(K,V)->KR`)
-- `KTable.groupBy(selector)` → `KGroupedTable` (selector `(K,V)->KeyValue<KR,VR>`; any readable table — materialized,
-  derived `filter`/`mapValues`/`transformValues`, suppressed, windowed; only an unmaterialized join result fails the build)
+- `KTable.groupBy(selector)` → `KGroupedTable` (selector `(K,V)->KeyValue<KR,VR>`; any table, as in KS —
+  materialized, derived `filter`/`mapValues`/`transformValues`, suppressed, windowed, a join result built without
+  `Materialized`: an FK one gets a store on demand, over a **PK** one a `groupBy` feeding an aggregation keeps its own
+  memory `<groupBy name>-contribution-store` — none when the join already has a store — filled from the join's inputs
+  at start unless its aggregations are new too, KSC-166)
 
 **`KGroupedStream` folds → all return `KTable`:**
 - `count()` (+ `(Named)`, `(Materialized)`, `(Named, Materialized)`) → `KTable<K, Long>`

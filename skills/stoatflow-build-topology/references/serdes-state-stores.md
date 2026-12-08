@@ -125,7 +125,12 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
     `<app>-<join>-subscription-response-topic`;
   - **LEFT/OUTER stream-stream join** buffer → key + left values under the outer store's topic, right values under
     `<app>-<outer store>-changelog-right` (KS shares one subject for both sides, which a `BACKWARD` registry refuses
-    for two value types).
+    for two value types);
+  - **a join result built without `Materialized` that got a store** (PK or FK) → `<app>-<join>-result-store-changelog`
+    (`-key` / `-value`); **a `groupBy` memory** over a PK one → `<app>-<groupBy>-contribution-store-changelog-key` (the
+    source key) and `<app>-<groupBy>-contribution-store-changelog-group-key` / `-value` (grouping key, mapped value).
+    KS never has these (its FK result store is `KTABLE-FK-JOIN-OUTPUT-STATE-STORE-<n>`), so a port has not registered
+    them: with `auto.register.schemas=false` the store's first write fails until they are.
 
   **Advice to give:** with `auto.register.schemas=false`, pre-register these like KS internal subjects; name
   repartitions (`ensure.explicit.internal.resource.naming`) so a port keeps its KS repartition and FK subjects — a
@@ -241,6 +246,34 @@ and are refused as user stores on every path — given or derived (an aggregatio
 `timer`), used by the app or not. **Advice:** name stateful operators' stores with `Materialized.as` (or the site's own
 setting) and never reuse those three names.
 
+**Stores StoatFlow adds for a table-table join built without `Materialized`** (KSC-166; Kafka Streams computes these
+values from the join's inputs and keeps no store):
+- `<join name>-result-store` — given to a PK result by a prior-capturing `suppress` or an FK join with it as the left
+  table, to an FK result by any old-value consumer (or `fk-join.result-reads: materialize`). Named from the join
+  (`Named.as` / `TableJoined.as`, else the generated join name) — the name the join's store keeps when you add a
+  `Materialized.with(...)`, which sets serdes only — explicit iff the join is named; values under
+  `default.value.serde`. Queryable by name; `queryableStoreName()` stays `null` for a PK result.
+- `<groupBy name>-contribution-store` — the memory of a `groupBy` over a PK result that feeds an aggregation (explicit iff `Grouped.as`), byte-valued
+  under the `Grouped` serdes, else the grouping-key serde and `default.value.serde`; engine-owned (IQv2:
+  `UNKNOWN_QUERY_TYPE`). None when a suppress or FK join already gave the join its result store. Default store type
+  and logging, raised to persistent / logged when the aggregation it feeds is explicitly (a RocksDB store type or
+  supplier, `withLoggingEnabled`), so a restart that keeps the aggregation's counts keeps the memory.
+- Under the explicit-naming check (on by default) both are named already; with it off they take generated names
+  (`ktable-join-<n>-result-store`, `ktable-groupby-selectkey-<n>-contribution-store`) that move when the topology does.
+- **Seed:** a PK result store or a memory that is new and **empty after restoration** while the join's inputs hold data
+  is filled once from the inputs before RUNNING (readiness DOWN, like a restore; under HA in the promotion's
+  activation, never on a standby), committing a slice each time its uncommitted state reaches
+  `statestore.uncommitted.max.bytes` (checked after each write: one large entry can pass it); a stopped start resumes,
+  and a completed seed is recorded and never repeated (an in-memory store without a changelog keeps no record and is
+  seeded at every start). That is what makes a migrated KS app retract correctly. Not seeded: a memory whose
+  aggregation is new too (a `groupBy` added to a running app — it counts each key from its first update and never goes
+  below zero, where KS subtracts from the empty aggregation). `TopologyTestDriver` never seeds. **Any failure in the
+  seed** — joiner, selector, a serde — **fails the start** (HA: the promotion), whatever the processing handler, naming
+  the store and the step, and the key when the step was one key's; fix the code or reset the application (a failed
+  commit can pass on a restart).
+- A value the default serde cannot write fails at the store's first write, naming the store and the setting (KS fails
+  at start) — set `default.value.serde`, `Grouped.with(...)` or a `Materialized` with serdes on the join.
+
 **`.withChangelogNumPartitions(n)` — per-store changelog partition count** (also on `StreamJoined`, the
 Processor-API `StoreBuilder`, and `Suppressed.BufferConfig`; the unmaterialized timer store uses the
 `stoatflow.changelog.timer-num-partitions` config key). Defaults to the global
@@ -295,7 +328,20 @@ step.
 Store handles: `KeyValueStore<K,V>` (`get`/`put`/`delete`, atomic `compute(key, fn)` / `merge(key, value, fn)` /
 `putIfAbsent(key, value)` — per key within a commit epoch, on every key-value store, headers-aware and `lruMap`
 included; `fn` runs under the store's lock, so it must be short, must never write a store, and on an `lruMap` store
-must never read another `lruMap` store — two lanes doing that in opposite order deadlock);
+must never read another `lruMap` store — two lanes doing that in opposite order deadlock; an in-memory supplier's store
+used without its caching layer may call `fn` more than once, so `fn` must have no side effects; `fn` returns a new
+value and never changes the current one in place — with a byte-array serde it is the store's own bytes, as a `get` /
+`fetch` result is, in Kafka Streams too);
+`WindowStore<K,V>` has the same three per window — `compute(key, windowStart, fn)`, `merge(key, value, windowStart, fn)`,
+`putIfAbsent(key, value, windowStart)` — atomic per window within a commit epoch, with the key-value rules for `fn`
+(it may run more than once, so no side effects; it returns a new value and never changes the current one in place;
+a `null` result deletes the window; a
+duplicate-retaining store, i.e. a join buffer, throws `UnsupportedOperationException`; a window past retention is
+refused: `null` returned, nothing written, `dropped.records{reason=expired_window}`). Session and versioned stores have
+**no** compound operation — for a computed key there, wrap the read and the write in one shared `KeyLockManager`
+(below). `VersionedKeyValueStore.delete(key, ts)` is Kafka Streams': it returns the record valid **at** `ts`
+(`get(key, ts)`, with its `validTo`), not the latest, then writes the tombstone, as one atomic step per key; a delete
+older than the history retention writes nothing and returns `null` (`dropped.records{reason=expired_version}`);
 **to delete a key, write `put(key, null)` unless you need the previous value** — `delete()` returns it, so it
 reads (and deserialises) it first; `put(key, null)` is the same tombstone without the read, and it is what
 both StoatFlow's DSL and Kafka Streams do internally (https://stoatflow.io/docs/building/state-stores#deleting-a-key).
@@ -326,13 +372,16 @@ store, else the one they come from (a derived table's root store, a join's left 
 so no subject of its own, but `EmitOn.CHANGE` over a table with no store of its own serializes its values under
 `<application.id>-<node>-store-changelog` (register that `-value` subject when the serde does not register schemas
 automatically); a value the serde cannot serialize is emitted (one WARN; the rest of that commit too, then compared
-again). A key added and deleted within one commit emits nothing — except behind a join without `Materialized` (or a
-`filter`/`mapValues`/`transformValues` of one), which sends no old values: there every delete is emitted, so such a key
-sends a tombstone downstream never needed.
+again). A key added and deleted within one commit emits nothing — except behind a join without `Materialized` whose
+result has no store (or a `filter`/`mapValues`/`transformValues` of one), which sends no old values: there every delete
+is emitted, so such a key sends a tombstone downstream never needed. Behind one whose result got its store on demand (a
+PK result: a prior-capturing `suppress` or an FK join with it as the left table; an FK result: anything that needs its
+old values, or `fk-join.result-reads: materialize`), the valve gets real old values.
 Versioned `historyRetention` is retention **and** grace (older out-of-order records rejected).
 A versioned supplier in `Materialized.as(...)` makes any non-windowed key-value materialisation versioned
 (under the supplier's name): `table`/`toTable`, `KTable` `filter`/`mapValues`/`transformValues`, join results,
-non-windowed cogroup, `count`/`reduce`/`aggregate`. A rejected (too old) write forwards nothing; downstream
+non-windowed cogroup, `count`/`reduce`/`aggregate`. A rejected (too old) write forwards nothing and is counted
+`dropped.records{reason=expired_version}` (a WARN at most once a minute per store; Kafka Streams WARNs on each); downstream
 aggregations ignore out-of-order history writes per source key (KS `isLatest`). Windowed/session aggregations
 refuse a versioned supplier at build time; `globalTable` accepts one (KS refuses — `KSC-125`). A versioned table
 accepts only `suppress(untilBarrier())` (or `emit.mode: on-barrier`): latest changes consolidated per commit, history
@@ -450,7 +499,10 @@ against itself. From Java the vararg form compiles to an array:
 
 **You almost never need it.** Records with the same key run on the same lane in arrival order, so
 per-key read-modify-write is already serial, and `compute(key, fn)` / `merge(key, value, fn)` /
-`putIfAbsent(key, value)` are atomic for a single key.
+`putIfAbsent(key, value)` are atomic for a single key — on a window store too, per window
+(`compute(key, windowStart, fn)` …). A single **computed** key of a session or versioned store, which have no
+compound operation, is the other use: one shared instance around the read and the write
+(https://stoatflow.io/docs/building/state-stores#updating-one-entry-from-several-lanes).
 
 **From a punctuator** (ADR-154): `withLock` / `withLocks` first waits for the run's exclusive work at the next commit
 barrier — the sub-topology's record lanes are stopped there — and only then locks, so the lock is uncontended. Any
@@ -459,7 +511,8 @@ punctuator's first store, timer or `KeyLockManager` access: a lane blocked on it
 barrier the punctuator waits for, and the commit-stall watchdog (`stoatflow.commit-stall.threshold-ms`, 45 s) stops
 the app, the exclusive-work WARN naming the punctuator. Take it after the first store access, or release it before.
 
-**The boundary of what any lock can do:** `compute()`/`merge()` are atomic **within a commit epoch**.
+**The boundary of what any lock can do:** `compute()`/`merge()` — key-value and window alike — are atomic
+**within a commit epoch**.
 Across a barrier rotation neither `compute()` nor a `KeyLockManager` lock is sufficient — a lane still
 draining epoch N is structurally forbidden from reading a value another lane wrote into epoch N+1 (that
 would import uncommitted state into a committed transaction), so the two writes can derive from the same
@@ -472,8 +525,9 @@ by*. Two shapes break that:
    re-key into a node with a **writable** store — fails the build (`papi-key-affinity-presumed`,
    `error`); a Processor-API feeder, whose re-key is only presumed, warns
    (`papi-key-affinity-presumed-chain`, `warn`). See `references/processor-api.md`.
-2. **Writing a store key that is not the record key** — which is exactly what `withLocks` is for
-   (the transfer above; or many `orderId`s updating one `customerId` aggregate). Computed inside the
+2. **Writing a store key that is not the record key** — which is exactly what the atomic operations
+   (one computed key of a key-value or window store) and `withLocks` (several keys, or a session or versioned
+   store) are for (the transfer above; or many `orderId`s updating one `customerId` aggregate). Computed inside the
    processor at runtime, so no compile-time check can see it. The lock still does real work *within*
    an epoch; it simply does not extend across a rotation.
 
@@ -683,6 +737,73 @@ processing or deserialization handler that throws, or returns `null` or a `null`
 letters cannot be sent. The commit stops, the offsets are held, the restart sends again; a send failure is never committed past
 without a handler's `CONTINUE`. A record too large for its topic therefore crash-loops (as in Kafka Streams)
 until the topic's `max.message.bytes` is raised or a DLQ handler answers `CONTINUE`.
+
+**Under exactly-once the production handler is asked at most once about each error, and only about a record's own
+failure** (KSC-167). Once a send fails, Kafka
+fails every batch the producer had not sent yet, for any topic, with that same error. StoatFlow asks the handler
+about the first record carrying it, the one that failed, and replays the epoch for the others without asking (no
+quarantine, no dead letter), so they reach their topics once the epoch commits. This includes Kafka's `TransactionAbortableException`
+wrapping a failed send's error, and the broker's batch-level `InvalidTimestampException` / `InvalidRecordException`
+("One or more records have been rejected due to …"), and the other records of a refused record's own batch, which Kafka
+fails with a `KafkaException` ("…part of a batch which had…"): the handler is asked about the refused record alone. A
+`TransactionAbortableException` without a cause is an abort of the whole transaction, no record's own: every record
+carrying it replays, the first too, unasked. A handler that answers
+`CONTINUE` by type, such as Kafka Streams' documented one for `RecordTooLargeException`, so skips only the input record
+whose output failed. When the broker fails a whole batch with one error, the handler sees the batch's first record; each
+further record is asked about in a later replay round, from the poison-replay budget. An error Kafka reports as one
+shared object (no message of its own) is likewise asked about once per replay round. A send no handler is asked about —
+a changelog record, a dead letter, an output under `requiresAsyncRouting() == false` — that fails on its own stops the
+epoch at its commit, offsets held, its topic named, with advice that fits its failure
+(a timestamp refusal on an output adds that a handler routing asynchronous failures — `requiresAsyncRouting()` true, a
+custom handler by default or the default one with a `dlqTopic` — would be asked, and its `CONTINUE` skips the record;
+under exactly-once one a replay reads again, never an output with no source record — a window's final result, a
+punctuator's output — where a `CONTINUE` stops the application too): a size or timestamp refusal
+fails again after the restart until fixed; a send past the delivery timeout (`stoatflow.commit-barrier.timeout-ms`, a
+broker outage) goes through on the restart once the brokers recover (KSC-151); a send to a topic missing from the
+cluster fails the same way, after that timeout — create the topic, or fix its name (a missing ACL is no timeout: Kafka
+refuses the send at once with an authorization error, `FATAL`). These rules hold whenever
+the failure arrives, during the commit's own flush or abort too: a transaction abort then still replays, also one the
+coordinator answers to the commit itself. A dead letter is written after the abort in a transaction of its own; one
+that fails there stops the application at that commit (the error log names the dead-letter topic), and the restart
+writes it again. Every replay spends one from the poison-replay budget, so an epoch Kafka aborts again and again
+still stops, offsets held; its error then says no record failed on its own and points at the brokers and the
+transaction coordinator. Kafka Streams asks about
+every failure but commits nothing past them under exactly-once. Under at-least-once no failure is derived from another's:
+every failure a handler is asked about is its record's own.
+
+**An output stamped too far ahead crash-loops the same way.** Since Kafka 4.0 a topic's
+`message.timestamp.after.max.ms` (brokers: `log.message.timestamp.after.max.ms`) defaults to one hour, and an
+output carries its input record's event time (Kafka Streams parity), so a far-future event time — or an upstream
+producer clock running ahead — is refused with `InvalidTimestampException`, non-retriable.
+`DefaultProductionExceptionHandler` answers `FAIL` for it even with a `dlqTopic` (it writes a dead letter, and another
+at every restart). The application's error is a `StreamsException` naming the topic, the record's timestamp, how far
+ahead it is, the config and the remedies (one ERROR is logged at the first refusal no handler answered `CONTINUE`); its cause is the original
+failure. Changelog records and dead letters carry the producer's send time and are never refused for this. An output
+under `requiresAsyncRouting() == false` (the default handler without a `dlqTopic`) asks no handler: its error says so
+and offers no `CONTINUE`. Remedies:
+raise the limit on the output topics (the dependable one), or a custom production handler that answers
+`continueProcessing(deadLetters)` for the refused record — an `InvalidTimestampException`, or an
+`InvalidRecordException` when a batch held several, either carrying the broker's text "Timestamp … of message with
+offset … is out of range. The timestamp should be within […]" — and delegates the rest to
+`DefaultProductionExceptionHandler`. Match the broker's text, which names the refused record, not the type alone. Under
+exactly-once Kafka also fails every batch the producer had not sent yet, for any topic, with an
+`InvalidTimestampException` that names no record ("One or more records have been rejected due to invalid timestamp");
+StoatFlow replays those records and never hands them to the handler (KSC-167, above: Kafka Streams asks about each).
+Under exactly-once `CONTINUE` cannot skip an output with no source record — a window's final result, a punctuator's,
+timer's or scheduled source's output, a suppressed record emitted in a later epoch: the application stops on it as on a
+`FAIL` (the error says so and names the topic), and raising the limit is the only remedy. Under exactly-once each skip
+also aborts and replays its epoch, from the poison-replay budget (`stoatflow.commit-barrier.max-poison-replays`,
+default 10 per minute): the handler suits an occasional refusal; an upstream clock that keeps running ahead spends the
+budget and stops the application anyway — fix that clock, or raise the limit. The other records of the refused record's producer batch fail too, with a
+`KafkaException` ("…part of a batch which had … invalid records"): under exactly-once the handler is never asked about
+them — the epoch replays with the refused record quarantined; under at-least-once answer
+`continueProcessing(deadLetters)`, since a `RETRY` there is a `FAIL` (their output then goes to the DLQ,
+`__stoatflow.errors.target.topic` naming its topic). Kafka's batch-mate text
+does not say which record failed the batch, and the handler cannot find out (a batch-mate's failure can reach it before
+the refused record's), so the check also matches the batch-mates of a record the broker refused for another reason: that
+record's own `FAIL` from the default handler still stops the application, and under at-least-once its batch-mates are
+dead-lettered too and processed again after the restart. The full handler is on the website's error-handling page, "A
+handler for refused timestamps".
 
 Loss is bounded to the poison record's **own** outputs across every sink it fans out to — not zero — and a
 poison derived from **accumulated state** never converges (the next record on that key reproduces it).

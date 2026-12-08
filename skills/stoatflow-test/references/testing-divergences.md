@@ -211,6 +211,17 @@ A suppressed table's emission (KSC-154 amended): the buffer entry is removed **b
 two tables both derived from the suppressed one, which the driver runs inline, reads the emitted value inside the
 forward where Kafka Streams reads the prior.
 
+## The driver never seeds a join-result store (KSC-166)
+
+A PK join built without `Materialized` gets a store in StoatFlow when a `groupBy` feeding an aggregation (its
+`<groupBy>-contribution-store` memory), a prior-capturing `suppress` or an FK join with it as the left table
+(`<join>-result-store`) reads it. In production a new, empty one is filled from the join's inputs at start, before
+RUNNING — except a memory whose aggregations are all empty too, which production leaves empty as the driver does. The driver starts every store
+empty and **never seeds**: the stores fill as records are piped, which gives the same results as a production
+application that started empty. A seed failure (the joiner, selector or a serde throwing during the seed), which fails a
+real start whatever the processing handler, cannot show in a driver test — and neither can the seed's start-up time.
+Cover a migrated or long-running application's first start with a broker test (`integration-testing.md`).
+
 ## The production-fidelity caveat (retained divergence)
 
 TTD stream-time = `max(observed event-time)` with **no lag**. Production uses `BoundedOutOfOrderness(10s)`

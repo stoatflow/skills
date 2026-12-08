@@ -78,7 +78,9 @@ driver.close()
   (up to what the previous advance flushed; with a barrier-gated flush — `untilBarrier`, `emit.mode = on-barrier` — or
   timers, no further than the last barrier's watermark, so a manual-mode test of those calls `commitBarrier()`), and a
   write for a window or session already past retention is not kept (`dropped.records` reason
-  `expired_window` / `expired_session`; the driver's in-memory stores keep exactly retention, per entry). Versioned stores run in memory in the driver,
+  `expired_window` / `expired_session`; the driver's in-memory stores keep exactly retention, per entry), nor a
+  versioned write older than its history retention (`expired_version`) — each counted on the configured
+  `InstrumentationCallback` (`onDroppedRecord(reason)`), as in production. Versioned stores run in memory in the driver,
   so `READ_COMMITTED` on one reads live (with a WARN) — a test cannot show it for a versioned store.
 - `TestRecord(key, value, headers, timestamp)` — KS positional order; the timestamp is unset by default, and
   `pipeInput(record)` then takes the input topic's current time (KS parity). Any timestamp but `Long.MIN_VALUE` is
@@ -138,7 +140,11 @@ The TTD is a **fidelity approximation**, not the engine:
   — they are dropped. Pass the same event-time timestamps to the table's `pipeInput`.
 - **In-memory only.** All stores (even RocksDB-`Materialized`) run as in-memory twins; **no changelog** is
   written. Changelog/restoration, **EOS transactional commits**, and cross-key/lane ordering are
-  **structurally invisible** to the TTD — test those with a real broker.
+  **structurally invisible** to the TTD — test those with a real broker. So is the start-up seed of the stores a PK
+  join built without `Materialized` gets for an aggregation over a `groupBy`, an `untilTimeLimit` / `untilWindowCloses`
+  `suppress` or an FK left input (KSC-166): the driver never
+  seeds — every store starts empty and fills as records are piped — so a seed failure, which fails a real start, never
+  shows in a driver test.
 - **A punctuator runs on its own instance, in the driver too** (KSC-160). The constructor initialises a node's
   punctuator instance; the first piped record initialises the instance `process()` runs on. Expect two `init()` calls
   for a node with input; a punctuator never sees a field `process()` set (a field-buffer-then-flush test flushes

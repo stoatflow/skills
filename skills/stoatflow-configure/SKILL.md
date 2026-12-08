@@ -50,8 +50,9 @@ runtime:
   divergence — KS defaults to at-least-once.
 - **`stoatflow.lanes`** — `count` (virtual-partition parallelism per sub-topology, default `max(2, CPU cores / 4)`;
   **not** Kafka partitions; raise it when a CPU-bound sub-topology lags while the CPU is idle), `queue-capacity`
-  (300), `thread-type` (`PLATFORM` default | `VIRTUAL` — many lanes for blocking I/O; engine-wide, a WARN at
-  startup for more `PLATFORM` lanes than cores).
+  (unset: the heap plan sizes it — up to 4096 records per queue with a byte bound; set: that many records, no byte
+  bound; 300 with the heap plan off), `thread-type` (`PLATFORM` default | `VIRTUAL` — many lanes for blocking I/O;
+  engine-wide, a WARN at startup for more `PLATFORM` lanes than cores).
 - **`stoatflow.commit-barrier`** — self-tuning barrier cadence: `interval-ms` (500 seed),
   `min-interval-ms`/`max-interval-ms` (150/5000), `timeout-ms` (60000; **must be > interval-ms**; cascades
   to producer `transaction.timeout.ms`/`max.block.ms`/`delivery.timeout.ms`). Plus EMA/epoch-sizing knobs.
@@ -82,6 +83,13 @@ runtime:
   `RocksDBConfig.maxBackgroundJobs` / `maxOpenFiles` are nullable — `null` = from the plan (jobs: on a small pod
   stepped down to the largest count that keeps the cache at its 32 MiB floor; a pinned value is never changed). No container limit:
   one 256 MiB cache. Sizing the container (the memory report, `GET /memory`, the what-if) is in `stoatflow-operate`.
+  Inside the heap, **the heap plan** (`stoatflow.memory.heap-plan.enabled`, default `true`) sizes StoatFlow's own
+  pools from the heap ceiling after claiming `state.uncommitted-max-bytes`: consumer `fetch.max.bytes` /
+  `max.partition.fetch.bytes`, the partition buffers' byte threshold (`processing.buffered-bytes-per-partition`
+  unset), the lane queues, producer `buffer.memory` / `batch.size`, `timer-backend.max-cached-timers` (never above
+  100000; a set 100000 counts as unset), `caching.max-estimated-bytes` (follows the epoch) and
+  `state.restoration-pool-size` (lowered on a small heap). Any key you set wins and is claimed first; `false` keeps
+  the fixed defaults. The start-up `Heap plan: …` line shows its choices and the catch-up minimum.
 - **`stoatflow.dsl`** — `store-format` (`DEFAULT` | `HEADERS`): the global default for whether DSL-materialized
   stores (tables, `KTable` operators, table-table and FK join results, aggregations) persist the processing record's `Headers`
   (KIP-1271/1285). Per-store

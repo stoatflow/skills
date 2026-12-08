@@ -9,14 +9,14 @@ Read endpoints are `GET` (wrong method → 405; pre-startup → 503). **Expose o
 | `/health/live` | GET | Liveness — process healthy enough to stay alive? (200 UP / 503 DOWN). Flips DOWN if the commit pipeline freezes past `stoatflow.commit-stall.threshold-ms` (45 s). The licence never fails liveness. |
 | `/health/ready` | GET | Readiness — ready to process? 503 throughout restoration. Licence `VALID`, `UNVERIFIED` (registry unavailable, count unchecked) and `EXPIRED` are UP (an expired licence never stops a running instance); no licence (`NO_KEY`) → 503. |
 | `/info` | GET | App id, effective lane count (`app.lanes`) and record-lane thread type (`app.laneThreadType`; under DIRECT dispatch, `topology.dispatchMode`, no record lanes run), JVM/Kafka info, uptime, state, registered endpoints. |
-| `/config` | GET | Merged effective config (YAML; JSON via `Accept`): StoatFlow's sections, then every application section bound through the runtime's configuration (`payments-db`, …). Masked: `Secret` fields; values from `${secret:…}` or another sensitive resolver under any key (StoatFlow's sections too, for a runtime started with `fromConfig`); and keys whose name contains `password`, `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` in any spelling (`oauth-issuer`, `tokenizer` too) — the whole value under such a key (a list or map included) or section; a URL's `user:password@` is stripped; the licence key never shows. |
+| `/config` | GET | Merged effective config (YAML; JSON via `Accept`): StoatFlow's sections, then every application section bound through the runtime's configuration (`payments-db`, …). Masked: `Secret` fields; values from `${secret:…}` or another sensitive resolver under any key (StoatFlow's sections too, for a runtime started with `fromConfig`); and keys whose name contains `password`, `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` in any spelling (`oauth-issuer`, `tokenizer` too) — the whole value under such a key (a list or map included) or section; a URL's `user:password@` is stripped; the licence key never shows. `stoatflow.kafka.consumer-resolved` / `producer-resolved` show what the clients get after every layer — with the heap plan on, `fetch.max.bytes`, `max.partition.fetch.bytes`, `buffer.memory` and `batch.size` are the plan's (an explicit value stays). |
 | `/topology` `/topology/ks` `/topology/compiled` | GET | Native view · Kafka-Streams-compatible `describe()` view · compiled internal view. `/topology/ks` (JSON with `Accept: application/json`) is the pull equivalent of KS 4.4's KIP-1331 topology-description push — StoatFlow is a classic consumer group, so `describeStreamsGroups` never lists it (KSC-113). |
 | `/state` | GET | Lifecycle state + transition history. |
 | `/consumer` | GET | Consumer-group metadata, subscription, last commit time, per-partition buffer + pause state (`paused` for any reason: full buffer, the application pause, start-up restoration; watermark alignment never pauses). |
 | `/offsets` | GET | Per-partition committed source offsets + lag, and committed changelog offsets per store. |
 | `/watermarks` | GET | Global + per-partition event-time watermarks, idle flags, last event times. A partition whose next record is stamped in the future and held behind older records also shows `previewWatermarkMs` (what it counts with in the global watermark, while that is above its own) and `headHeldSinceMs`. With watermark alignment: `alignmentGroup`, `alignmentHeld`, `driftFromGroupMinMs` per partition, `alignmentGroupMins`, and `alignmentBinding` — `{group, partition, emptyLaggards, sinceMs}` of the hold keeping the whole application waiting, or `null` (also while a pause or backpressure, not the hold, is what stops dispatch; `sinceMs` survives that). A partition that waited in a hold with records buffered does not count that wait as silence: its `lastEventTimeMs` moves forward by it afterwards. Bounded timer cache (every timer backend): `rawGlobalMs`/`rawGlobalIso` (event time without the timer hold — ahead of `globalMs` only while it binds), `timerFrontierMs` (the first stored event-time timer not yet loaded, `null` when all are; `globalMs` never passes it; it moves back when a timer registers below it, `globalMs` never does), `timerHeld`/`timerHeldSinceMs`, and per partition `timerFrontierHeld` with `timerFrontierHeadMs` (the waiting record's time) and `timerFrontierContributionMs` (what it counts with — capped at the frontier, so it moves back with it). |
-| `/memory` | GET | The memory report: `profile`, `limitSource` (`cgroup-v2`/`cgroup-v1`/`none`), `limitMib`, `poolMode` (`planned`, `absolute` = `rocks-db.memory-mb`, `no-limit`, `second-engine`, `no-rocksdb`), `plan` in MiB (`jvm`, `heap`, `headroom`, `rocksdb`, `block-cache`, `memtables`, `native-reserve`, `epoch-batches`, `databases`, `background-jobs`, `allocator-slack`), `verdicts` per pool (`heap`, `block-cache`, `memtables`, `native-residue`, `container` → `oversized`/`comfortable`/`tight`/`starved`/`unknown`), `fitsMib` (the smallest limit that holds what every pool uses; `null` until measured), `slackMib`, `hint`, `valve` (`active`, `steps`), `simulated` (`[{capacityBytes, dataHitRatio}]`), `signals`, `warnings`, `sampledAtMs`, `planLine`. Before the first sample, the plan alone. |
-| `/memory/what-if` | GET | The plan's own function on another input, read-only: `?limit=<MiB>` (the split there), `?cache=<MiB>` (the smallest limit giving that block cache), `?heap=<MiB>` (the smallest limit giving that heap) — at most one — optionally `&profile=`. Answers `question`, `profile`, `limitMib`, `plan`, `measured` (hit ratio, simulated point, residue peak), `warnings`, `error`; no size → the plan the engine runs on (also without a container limit); 400 for a bad question, 503 before the application has started. |
+| `/memory` | GET | The memory report: `profile`, `limitSource` (`cgroup-v2`/`cgroup-v1`/`none`), `limitMib`, `poolMode` (`planned`, `absolute` = `rocks-db.memory-mb`, `no-limit`, `second-engine`, `no-rocksdb`), `plan` in MiB (`jvm`, `heap`, `headroom`, `rocksdb`, `block-cache`, `memtables`, `native-reserve`, `epoch-batches`, `databases`, `background-jobs`, `allocator-slack`; with the heap plan on also `heap.epoch`, `heap.input`, `heap.output`, `heap.lanes`, `heap.timers`, `heap.reserve`), `verdicts` per pool (`heap`, `block-cache`, `memtables`, `native-residue`, `container` → `oversized`/`comfortable`/`tight`/`starved`/`unknown`), `fitsMib` (the smallest limit that holds what every pool uses; `null` until measured), `slackMib`, `hint`, `valve` (`active`, `steps`), `simulated` (`[{capacityBytes, dataHitRatio}]`), `signals`, `warnings`, `sampledAtMs`, `planLine`, `heapPools` (the heap plan in bytes — `heap.ceiling`, `record`, `usable`, `epoch`, `input.*` (fetch sizes, partition-buffer bound, per-partition floor/shared/cap, records per partition), `output.*` (`buffer-memory`, `batch-size`), `lanes.*` (bytes, share, slots, gated queues), `timers.*` with timers, `reserve`, `restore.worker`, `catch-up-minimum.heap`, and now-held `input.used`, `lanes.queued`, `lanes.held`; `null` with `memory.heap-plan.enabled: false`). Before the first sample, the plan alone. |
+| `/memory/what-if` | GET | The plan's own function on another input, read-only: `?limit=<MiB>` (the split there), `?cache=<MiB>` (the smallest limit giving that block cache), `?heap=<MiB>` (the smallest limit giving that heap) — at most one — optionally `&profile=`. Answers `question`, `profile`, `limitMib`, `plan`, `measured` (hit ratio, simulated point, residue peak), `warnings`, `error`, `heapPools` (the heap plan at the answer's heap, records priced at the lanes' measured mean — its catch-up minimum can differ from the start's 1 KiB one; no usage keys); no size → the plan the engine runs on (also without a container limit); 400 for a bad question, 503 before the application has started. |
 | `/licence/usage` | GET | The licence usage report (`stoatflow-usage/1`, the same JSON as `stoatflow-licence-tool report`) for `from`…`to` (UTC days, `YYYY-MM-DD`; default the last 30 days, at most 400), read from the licence history topic on demand; `include-app-names=true` adds names in clear (hashed otherwise). 400 bad parameter, 503 no licence registry / history unreadable. In-cluster only. |
 | `/licence` | GET | Offline licence state: `status` (`VALID`, `UNVERIFIED`, `EXPIRED`, `NO_KEY`), `licenceId`, `sequence`, `licensee`, `customer`, `tier`, `scope`, `expiresAt`, `daysRemaining`, `restartGraceEndsAt`, `environmentClass`, `environment`, `service`, `applicationId`, `haMode`, `haRole`, `clusterId`, `allowances` (per class: `licensed`, `cap`, `registered`, `starting`, `standbysRunning`, `standbysCounted`, `free`), `services` (`service`, `environment`, `class`, `applicationIds`, `counts`) and `registry` (`available`, `topic`, `historyTopic`, `brokerClock`, `clockSkewMs`). |
 | `/pause` `/unpause` | POST | Pause (→ `DRAINING` → `PAUSED`, readiness DOWN, no rebalance) / resume (→ `RUNNING`). Wrong state → 400. |
@@ -175,7 +175,8 @@ report (`GET /memory`) as meters:
 
 - `stoatflow.memory.plan.bytes{pool}` (gauge) — the plan's split: `jvm`, `heap`, `headroom`, `rocksdb`, `block-cache`,
   `memtables` (Σ, inside the cache), `native-reserve` and its terms `epoch-batches`, `databases`, `background-jobs`,
-  `allocator-slack`, and `simulated-cache` with the simulated points on — `/memory`'s plan keys; they nest, never add up.
+  `allocator-slack`, and `simulated-cache` with the simulated points on; with the heap plan on also `heap.epoch`,
+  `heap.input`, `heap.output`, `heap.lanes`, `heap.timers`, `heap.reserve` — `/memory`'s plan keys; they nest, never add up.
 - `stoatflow.memory.verdict{pool}` (gauge) — `heap`, `block-cache`, `memtables`, `native-residue`, `container`:
   0 oversized, 1 comfortable, 2 tight, 3 starved, -1 unknown. Alert: `max(stoatflow_memory_verdict{pool!="block-cache"})
   == 3` for 30m (a starved cache costs latency, not a restart); the residue at `== 3` only — the smallest pods run it
@@ -255,7 +256,10 @@ report (`GET /memory`) as meters:
   a window or session store for a window or session its retention has already passed — a stream–stream join input
   later than its join store's retention, or a Processor API store write; the store keeps no such write, as Kafka
   Streams' stores skip one to an expired segment; a WARN at most once a minute per store. A join input counted here
-  still emits its own result — in a left or outer join its `null`-side one — and no later input can match it). The
+  still emits its own result — in a left or outer join its `null`-side one — and no later input can match it),
+  `expired_version` (a versioned store's `put` or `delete` older than its history retention — a versioned table's
+  late input, or a Processor API write; nothing is written or forwarded, as Kafka Streams' versioned store skips it;
+  a WARN at most once a minute per store). The
   tag *is* the semantics — always group by it rather than alerting on the bare total.
 - `stoatflow.sink.records.negative.timestamp.total{sink_name,topic}` — output records whose event time was negative
   (a valid event time in StoatFlow). Kafka cannot store a negative timestamp, so the sink sends the record without one
@@ -263,6 +267,12 @@ report (`GET /memory`) as meters:
   Counted per record, one WARN per sink. An unexpected non-zero value usually means an upstream slip (a wrong-sign
   extractor); set `FailOnInvalidTimestamp` / `LogAndSkipOnInvalidTimestamp` as the extractor to refuse negative input.
 - Store operation latency is `stoatflow.store.{get,put,delete,range,all,flush}.latency` (all `debug`).
+- `stoatflow.store.heap.bytes{store_name,store_type}` (`info`) — estimated heap bytes of the committed data an
+  in-memory key-value, window or session store, or an `lruMap` store, holds (key + value bytes per entry plus a fixed
+  per-entry overhead; `store_type` `in_memory`, `in_memory_window`, `in_memory_session`, `in_memory_lru`). Sampled
+  ~1 Hz from a counter the store keeps at each write, so reading it costs nothing. The answer to "which store fills
+  the heap"; a caching overlay's bytes are `stoatflow.store.uncommitted.bytes`. RocksDB-backed stores have no series
+  (their data is off the heap).
 - `stoatflow.store.segments{store_name,store_type}` (`info`) — live RocksDB instances a **segmented**
   window/session store holds (~7 file descriptors each, no upper bound). Plateaus at
   `retention / segmentInterval + 1` while event time advances; **climbs** for as long as the watermark is
@@ -289,6 +299,30 @@ report (`GET /memory`) as meters:
   state bytes toward `stoatflow.state.uncommitted-max-bytes`, and past it dispatch pauses until the commit is done, so
   dispatcher stalls with a low `epoch.uncommitted.bytes` point here: high fan-out, large output records or slow commits. Near 0 between commits; not
   listed by an at-least-once application.
+- The heap plan's bounds (`info`; the byte meters are absent with `memory.heap-plan.enabled: false`). Read them against
+  the budgets the `Heap plan:` start-up line names:
+  - Input:
+    - `stoatflow.buffer.partitions.bytes`: every source partition buffer together, sampled ~1 Hz.
+    - `stoatflow.buffer.partitions.byte.pauses.total`: capacity pauses the byte bound made while the record count still
+      had room (large records, or many partitions on a small heap). Each is also a
+      `stoatflow.consumer.partition.paused.total{reason=capacity}`.
+  - Lanes:
+    - `stoatflow.lane.queue.bytes{lane_id,chain}`: one lane's queued bytes.
+    - `stoatflow.lane.gate.parks.total{lane_id}`: times a record waited because the lane's queued bytes were at its share.
+      A downstream sub-topology falling behind shows here first. It stays at 0 on a lane with an explicit
+      `lanes.queue-capacity`, which has no byte gate.
+    - `stoatflow.dispatcher.batch.held.total`: batches the dispatcher held because a target lane was full in records or,
+      under the heap plan, in bytes.
+  - Barriers:
+    - `stoatflow.lane.holdback.bytes`: records held ahead of a barrier, re-checks and pending units. These count toward
+      `stoatflow.state.uncommitted-max-bytes`.
+    - `stoatflow.barrier.subtopology.alignment.latency{sub_topology}` (Timer, P50/P99): one hop of the barrier cascade,
+      so a deep topology shows which sub-topology the alignment time goes to.
+  - Reading them together:
+    - During a catch-up, byte pauses and held batches are expected. They are the bounds working, and they return to 0
+      once the backlog is gone.
+    - Steady-state byte pauses with the buffer total at its budget mean the input pool is small for the records. Give
+      the pod more memory, or set `processing.buffered-bytes-per-partition`.
 - `stoatflow.subtopology.exclusive.work{sub_topology,chain,reason,phase}` (`info`, Timer) — how long a sub-topology's
   record lanes stood parked at a commit barrier while work on its state ran alone, one sample per pause and phase.
   `reason = punctuator`: a Processor API punctuator's shared part — from its first connected-store, timer or

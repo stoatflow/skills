@@ -24,7 +24,8 @@ it to fully stop** before creating the replacement → at-most-one-running. (Do 
 StatefulSet rollout already gives the guarantee.) Full manifest in
 `references/kubernetes-and-ha.md`.
 
-- **Probes:** readiness `GET /health/ready` (503 throughout restoration — gates traffic), liveness
+- **Probes:** readiness `GET /health/ready` (503 throughout restoration and the start-up seed of a new join-result
+  store — gates traffic), liveness
   `GET /health/live`, and a `startupProbe` on `/health/ready` with a generous `failureThreshold` (state
   restoration can take minutes).
 - **State:** a PVC (`volumeClaimTemplates`) mounted at `stoatflow.state.dir` — durable, but **not
@@ -126,6 +127,12 @@ reference for the full behaviour and the embedded-`:core` caveat.
   quarter of the heap, 16–256 MiB — 256 MiB on every heap ≥ 1 GiB; fires an early `MEMORY_PRESSURE` commit; under
   exactly-once it also counts the output held back during a commit, `stoatflow.eos.send.buffer.bytes`) is held on the
   heap **and** reserved again beside the cache.
+- **The heap plan** (`stoatflow.memory.heap-plan.enabled`, default `true`) sizes StoatFlow's own heap pools from the
+  heap: the consumer's fetch sizes, the partition buffers' byte threshold, the lane queues (up to 4096 records, a byte
+  gate each), the producer's `buffer.memory`/`batch.size`, the timer cache, the per-store cache cap and the restore
+  workers, after claiming `uncommitted-max-bytes` — so a restart into a backlog fits the heap. A key you set always
+  wins; `false` keeps the fixed defaults. Read the start-up `Heap plan: …` line: it ends with the **catch-up minimum**,
+  and a WARN fires when the heap is below it. references/tuning.md → The heap plan.
 - **Small pods:** the `lean` profile — the smallest documented pods are 256 MiB (stateless) / 512 MiB (stateful, a few stores) on
   the JVM, 128 / 256 MiB as a native image (recommended at 256 MiB and below); below them the plan WARNs. Measured at
   ~50 records/s: JVM 160–215 MiB resident, native 16–55 MiB. G1 stays; optional G1 trims are not defaults.
@@ -139,6 +146,43 @@ reference for the full behaviour and the embedded-`:core` caveat.
   alone: a full LRU cache reads the same at 1 GiB and 4 GiB. Trade the cache, never the container: a tight cache
   costs latency, a tight container restarts. Starting sizes, how long to observe, alerts and logs: references/tuning.md
   → Sizing memory (the website's Operating → Right-sizing memory page).
+
+## Join-result stores: changelogs, subjects, the start-up seed
+
+A primary-key table-table join built **without** `Materialized` gets stores StoatFlow keeps where Kafka Streams
+computes from the join's inputs: `<join>-result-store` once a prior-capturing `suppress` or a foreign-key join
+(as its left table) reads it, and `<groupBy>-contribution-store` for a `groupBy` over it. A foreign-key join's result
+gets `<join>-result-store` too, once an operator needs its old values. Operationally:
+
+- **Internal topics:** `<app>-<join>-result-store-changelog` and `<app>-<groupBy>-contribution-store-changelog` —
+  compacted changelogs like any store's: create them when pre-creating topics, grant the principal the same rights as
+  on the other changelogs (a prefixed ACL on `<app>-` covers them), and count them in restore time and HA standby lag.
+- **Schema-registry subjects** Kafka Streams never had: `<app>-<join>-result-store-changelog-key` / `-value`,
+  `<app>-<groupBy>-contribution-store-changelog-key` and `<app>-<groupBy>-contribution-store-changelog-group-key` /
+  `-value`. With `auto.register.schemas=false` register them first — the store's first write fails until they exist.
+- **The seed:** a PK result store or memory that is new and **empty after restoration** while the join's inputs hold
+  data (the first start after the operator was added; the first start after a Kafka Streams migration) is filled once
+  from the inputs **before RUNNING** — readiness DOWN, like a restore, and the time counts against the
+  `startupProbe`. Under HA it runs in the **promotion's activation**, after its catch-up, never on a standby: the first
+  activation after such a store was added (or after a migration under HA) takes that much longer. The seed's record
+  replicates with the store, so a standby that caught up skips it at a later failover; only a failover before the
+  record reached the standby (the active died mid-seed, or right after it) seeds again. It commits a slice each time
+  its uncommitted state reaches `statestore.uncommitted.max.bytes` (`stoatflow.state.uncommitted-max-bytes`) — a
+  threshold checked after each write, so a single large entry can pass it — each slice before processing starts, so a
+  store of any size is filled in bounded steps within the transaction timeout; a start stopped mid-seed (crash,
+  failed commit) resumes after the last committed slice and keeps it. A completed seed is recorded and never runs
+  again — except in an in-memory store without a changelog (changelogs or restoration off), which keeps nothing across
+  a restart and is seeded at every start. Not seeded: a memory whose aggregation is new too (a `groupBy` added to a
+  running app — it counts each key from its first update).
+- **Runbook — a start (or promotion) fails in the seed:** the exception names the store and the step, and the key
+  when the step was one key's (the joiner reading the join's current value, or the selector and its serdes writing the
+  store); a slice's commit or the seed's record names no key. Any failure there fails the start — state `ERROR`; under
+  HA the promotion fails and the pod self-terminates to `ERROR` — **whatever the processing exception handler** (it is
+  not asked: a skipped key would leave the store wrong for good). A failure in your code fails a restart the same way:
+  the seed resumes and reaches the same key. A commit failure (the broker, the disk) may pass on a restart. Ways out: **fix the code** (or the data it chokes on) and redeploy, or
+  **reset the application** (its stores then start from empty inputs, nothing is seeded, and reprocessing rebuilds
+  them). A value the default value serde cannot write fails at the store's first write instead, naming the store and
+  `default.value.serde` — set that, `Grouped.with(...)`, or a `Materialized` with serdes on the join.
 
 ## Store-format downgrade (record headers turned off)
 
@@ -228,7 +272,8 @@ stop dispatch for every source — shorten the punctuator's store part or move t
       `<app>-stoatflow-watermark-changelog` (1 partition; any windowed aggregation, time-based `suppress` or
       stream-stream join), `<app>-<store>-emitfrontier-changelog` per `onWindowClose()` aggregation,
       `<app>-timer-store-changelog` when a processor declares timer types (`declaredTimerTypes()`) on a persistent
-      timer backend with its changelog on. Startup
+      timer backend with its changelog on, and the join-result stores' (`<app>-<join>-result-store-changelog`,
+      `<app>-<groupBy>-contribution-store-changelog` — see above). Startup
       names any that is missing.
 - [ ] Mirroring changelogs to another cluster? Replicate them **with their record headers** (MirrorMaker 2
       does): the changelog format version is a native header, and a replicator that drops headers makes every
@@ -244,6 +289,10 @@ stop dispatch for every source — shorten the punctuator's store part or move t
       (`MissingOutputTopicException`, naming it; `validation.validate-output-topics`, on by default). Topics a
       `TopicNameExtractor` picks per record are not checked — create those too.
 - [ ] Exception + deserialization handlers chosen; DLQ monitored.
+- [ ] Output timestamps within the output topics' `message.timestamp.after.max.ms` (one hour by default since Kafka
+  4.0): an output carries its input's event time, and a refused one stops the app on every start (the error names the
+  topic and the config). Raise the limit, or skip such records with a production handler that answers `CONTINUE`
+  (a custom one is asked by default; under `requiresAsyncRouting() == false` none is, and the error says so).
 - [ ] Resources sized (CPU/memory for one process; lane count checked against the load — the default is
   2 per sub-topology up to 11 cores); `-XX:+UseG1GC`. Memory **requests equal to limits**; the state directory not
   on an `emptyDir` with `medium: Memory`.

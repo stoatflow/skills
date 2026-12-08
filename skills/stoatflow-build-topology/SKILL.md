@@ -95,6 +95,12 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
   `topology.processor-api-key-affinity: presumed` to restore the boundary everywhere; or stop keying the
   store by the post-re-key key. An **injective** (1:1) re-key is safe with no boundary — StoatFlow lanes
   by the *old* key — and a node that declares a timer keeps its boundary regardless.
+- **A store key the processor computes** (a region, a customer id, a fixed `"summary"` — not `record.key()`) is
+  written from every lane, since state is global: a `get` then a `put` loses updates. Advise one atomic step —
+  `compute` / `merge` / `putIfAbsent` on a key-value or **window** store (`compute(key, windowStart, fn)`), one shared
+  `KeyLockManager` around read and write on a session or versioned store (they have no compound operation). All are
+  atomic **within a commit epoch** only; an exact count under every interleaving needs a re-key onto the computed key
+  and a DSL aggregation (`references/serdes-state-stores.md`).
 - **A punctuator runs on its own instance** (KSC-160): every Processor API node has a dedicated punctuator
   instance, so a punctuator never sees fields `process()` sets. Never write a punctuator that flushes a buffer
   `process()` filled in a field, or a `process()` that cancels a `Cancellable` kept in a field — both fail silently;
