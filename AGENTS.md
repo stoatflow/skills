@@ -1,6 +1,6 @@
 # StoatFlow — rules for AI coding assistants
 
-> **Targets StoatFlow 1.0.0-rc.8 (Kafka Streams 4.4 API surface).** Pre-GA — pin the matching
+> **Targets StoatFlow 1.0.0-rc.9 (Kafka Streams 4.4 API surface).** Pre-GA — pin the matching
 > release of this file if your StoatFlow version differs.
 
 StoatFlow is a JVM stream-processing library that is **source-compatible with Kafka Streams 4.4 via an
@@ -74,6 +74,14 @@ Mis-routed by the blind swap (fix by hand / the OpenRewrite recipe fixes them): 
     nothing; a `Cancellable` cancelled from `process()` cancels nothing — keep shared state in a store. Its store and
     timer work runs alone at the next commit barrier, pausing the sub-topology: keep it short; long or per-key
     time-driven work belongs in timers. *(KSC-160)*
+13. **Operator names are checked when the app is built:** `ensure.explicit.internal.resource.naming` defaults to
+    `true` (KS: `false`) and covers node names as well as stores, so a topology with a generated name — an operator
+    without `Named`, a source without `Consumed.as`, a sink without `Produced.as` — fails when `StoatFlow` is built
+    (`TopologyValidationException`, naming each one; under `StoatFlowRuntime`, during its start), before `start()`.
+    Nodes no setting can name (a join's halves, `groupBy`'s change record) are not checked. Name the rest, or set the
+    key `false` (`stoatflow.validation.ensure-explicit-naming: false` in YAML). A `TopologyTestDriver` or
+    `StoatFlowTestDriver` checks only when its config sets the key, so set it in the tests as the application runs it
+    (`true` unless you turned the check off), or they pass on a topology the application refuses. *(KSC-157)*
 
 ## Config quick rules
 
@@ -114,9 +122,9 @@ dependencyResolutionManagement {
 }
 // build.gradle.kts
 dependencies {
-  implementation("io.stoatflow:stoatflow-runtime:1.0.0-rc.8")   // batteries-included (pulls -core)
-  // implementation("io.stoatflow:stoatflow-core:1.0.0-rc.8")   // DSL/engine only
-  // testImplementation("io.stoatflow:stoatflow-test-utils:1.0.0-rc.8")
+  implementation("io.stoatflow:stoatflow-runtime:1.0.0-rc.9")   // batteries-included (pulls -core)
+  // implementation("io.stoatflow:stoatflow-core:1.0.0-rc.9")   // DSL/engine only
+  // testImplementation("io.stoatflow:stoatflow-test-utils:1.0.0-rc.9")
 }
 ```
 

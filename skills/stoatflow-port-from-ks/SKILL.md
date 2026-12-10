@@ -54,7 +54,24 @@ A port has **two halves**:
 3. **Build.** Remaining compile errors should map one-to-one onto the §2 rows in
    `references/divergences.md`. Anything else is a recipe bug.
 
-4. **Carry state** (stateful apps) — `references/data-migration.md`.
+4. **Test with the start's naming check on.** StoatFlow refuses to start a topology with an unnamed operator
+   (KSC-157, below), but a `TopologyTestDriver` checks only when its config sets
+   `ensure.explicit.internal.resource.naming` — so a ported test suite passes and the first start fails. Set the key
+   in the driver tests as the application runs it — `true` unless you turned the check off:
+   - a test ported with its `Properties`:
+     `props.put(StreamsConfig.ENSURE_EXPLICIT_INTERNAL_RESOURCE_NAMING_CONFIG, true)` (the driver keeps the
+     topology's built sub-topology settings);
+   - a `StreamsConfig` test: one config,
+     `StreamsConfig.builder(...).ensureExplicitNaming(true).build()` with the application's serde defaults, that
+     the test's `StreamsBuilder(TopologyConfig(config))` is built from **and** `TopologyTestDriver.fromBuilder(builder,
+     config)` gets — a config passed to the driver replaces the one the topology was built with;
+   - a `StoatFlowTestDriver.fromConfig(...)` test: `stoatflow.validation.ensure-explicit-naming: true` in the test
+     `application.yaml`, or `configOverrides = { ensureExplicitNaming(true) }` — left unset, it does not check either.
+
+   Then name what the refusal lists, or turn the check off in the tests and the application
+   (`stoatflow.validation.ensure-explicit-naming: false` in YAML).
+
+5. **Carry state** (stateful apps) — `references/data-migration.md`.
 
 ## §1 — The import swap (the whole of step one)
 
@@ -111,7 +128,7 @@ typical port always hits:
   consumer since 2.1 reads it; `stoatflow.kafka.producer.compression.type` restores the old one. Parallelism
   starts at `max(2, CPU cores / 4)` `PLATFORM` lanes per sub-topology (KS: one stream thread); `num.stream.threads`
   maps to `lanes.count`. Blocking I/O in processors: raise `lanes.count` with `lanes.thread-type: VIRTUAL`
-  (a KS-keyed `Properties` takes `lanes.thread-type=VIRTUAL` too).
+  (a `Properties` takes `stoatflow.lanes.thread-type=VIRTUAL`).
 - **`StreamPartitioner` (KSC-34):** lives in `io.stoatflow.core.topology`, not `processor`. Multicast on
   `repartition()` throws (single-instance) — multicast only on sinks. KS 4.4 shape (KIP-1321): a class overriding
   the 5-arg `partitions(..., headers, numPartitions)` is called with the record's headers; 4-arg lambdas compile.
@@ -134,7 +151,14 @@ typical port always hits:
 
 - **Output topics (KSC-148):** KS lets the first send create a sink or DLQ topic (broker auto-creation); StoatFlow
   refuses to start while one is missing (`MissingOutputTopicException`, naming it). Create them before the cutover,
-  or set `validation.validate-output-topics=false` for a cluster that relies on auto-creation.
+  or set `stoatflow.validation.validate-output-topics=false` for a cluster that relies on auto-creation.
+- **Explicit naming (KSC-157):** `ensure.explicit.internal.resource.naming` absent ⇒ **on** (KS: off), and it checks
+  node names as well as stores — a ported app with any unnamed operator refuses to start (`TopologyValidationException`
+  at `StoatFlow` construction, naming each site and the setting that names it: `Named`, `Consumed.as`, `Produced.as`,
+  `Grouped.as`, `Materialized.as`, …). Name them, or set the key `false` (YAML
+  `stoatflow.validation.ensure-explicit-naming: false`). A `TopologyTestDriver` checks only when its config sets the
+  key, so set it in the driver tests as the application runs it — `true` unless you turned the check off (runbook
+  step 4).
 
 The **complete, register-ID-tagged** table (every `KSC-NN` / `D-N`, with the exact fix) is in
 **`references/divergences.md`**. Work it against your build errors.

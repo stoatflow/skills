@@ -65,7 +65,7 @@ driver.close()
   A `WALL_CLOCK_TIME` scheduled source fires on the **first** `advanceWallClockTime` (it is due at start —
   unlike a WC punctuator, which waits one interval), a `STREAM_TIME` one at the first stream-time advance — the
   first `pipeInput` under the default `test.driver.commit-per-pipe`, else the first `advanceWatermark` — unless
-  it starts at `ScheduledStart.NEXT_INTERVAL` (per source, or `dsl.scheduled-source-start`). An advance spanning
+  it starts at `ScheduledStart.NEXT_INTERVAL` (per source, or `stoatflow.dsl.scheduled-source-start`). An advance spanning
   many intervals or cron occurrences fires a source **once**, not once per interval. While `pause()`d, advances
   fire nothing; `unpause()` fires what they skipped, once per clock.
 - **State:** `getKeyValueStore(name)` (unwraps timestamped and headers-aware → raw `V`), `getWindowStore`,
@@ -159,7 +159,7 @@ The TTD is a **fidelity approximation**, not the engine:
 - **Boundary key serialization IS reproduced** (record path AND window-close/suppress/punctuator
   emissions): a key crossing a sub-topology boundary — where a re-keyed record reaches an aggregation,
   a join, `toTable()`, or an explicit `repartition()` (ADR-138; a re-key alone opens no boundary, and
-  since 1.0.0 `process()`/`processValues()` no longer open one either — `topology.processor-api-key-affinity`
+  since 1.0.0 `process()`/`processValues()` no longer open one either — `stoatflow.topology.processor-api-key-affinity`
   defaults to `off`) — is
   serialized with the same resolved boundary serde as production, so an unresolvable re-keyed boundary
   raises `LaneKeySerializationException` in the test instead of only in production. If a previously-green
@@ -169,7 +169,7 @@ The TTD is a **fidelity approximation**, not the engine:
   resort (only when `default.key.serde` was never configured), so this reaches the exception less often
   than it used to — it still fires when the re-key changes the key TYPE, since the inherited serde
   cannot encode the new key.
-- **`topology.validation.<rule-id>` failures surface here too.** The rules are raised at
+- **`stoatflow.topology.validation.<rule-id>` failures surface here too.** The rules are raised at
   topology-compile time, so a rule at `error` fails `TopologyTestDriver` construction with no
   broker — the aggregate message names every offending site. Useful as a deliberate guard in a test
   suite; also the first thing to check when a driver suddenly refuses to build. At `warn` the same
@@ -180,8 +180,8 @@ The TTD is a **fidelity approximation**, not the engine:
   `inherited-boundary-key-serde` and `papi-key-affinity-presumed-chain` default to `warn`, but
   **`papi-key-affinity-presumed` defaults to `error`** — a re-key feeding a Processor API node that
   connects a writable store fails the driver. That is deliberate (it is silent data loss at runtime);
-  the remedies are `repartition()`, `topology.processor-api-key-affinity: presumed`, or re-keying the
-  store. Never tell a user a `topology.validation.*` key cannot fail their build.
+  the remedies are `repartition()`, `stoatflow.topology.processor-api-key-affinity: presumed`, or re-keying the
+  store. Never tell a user a `stoatflow.topology.validation.*` key cannot fail their build.
 - **The output-topic check is not run by the driver.** `StoatFlow.start()` refuses when a sink or dead-letter topic
   is missing (`MissingOutputTopicException`, KSC-148); the `TopologyTestDriver` never starts, so a driver test
   passes against a topic name the broker does not have. A broker test that starts the app must create them.

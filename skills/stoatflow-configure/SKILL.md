@@ -21,9 +21,14 @@ Read `references/stoatflow-primer.md` first. **Do not invent config keys** — e
 2. **Typed `StreamsConfig.Builder`** (with `:core`) — `StreamsConfig.builder(applicationId, bootstrapServers)`
    + fluent setters, or `streamsConfigOverrides { … }` in the runtime builder. A Kafka Streams
    `Properties`/`Map` adapts in via `StreamsConfig.fromProperties(props).build()` / `fromMap(map).build()`
-   — see `references/ks-config-mapping.md`. The timer backend (`timerBackend(TimerBackend.TwoTier | RocksDB |
-   InMemory)`, YAML `stoatflow.timer-backend`) has no Properties/Map key: chain `.timerBackend(...)` after
-   `fromProperties(props)`; in `streamsConfigOverrides` it replaces the whole YAML `timer-backend` block.
+   — see `references/ks-config-mapping.md`. It takes the Kafka Streams keys **and every StoatFlow setting by its
+   full YAML path**: `stoatflow.commit-barrier.capped-growth-factor: 2.0` is
+   `props.put("stoatflow.commit-barrier.capped-growth-factor", "2.0")` (constants in
+   `io.stoatflow.core.config.StoatFlowConfigKeys`: `COMMIT_BARRIER_CAPPED_GROWTH_FACTOR`; path after `stoatflow.`,
+   `.`/`-` → `_`, upper case). Licence keys are refused there (use `STOATFLOW_LICENCE_*` / `-Dstoatflow.licence.*`).
+   The timer backend (`timerBackend(TimerBackend.TwoTier | RocksDB | InMemory)`, YAML `stoatflow.timer-backend`)
+   is `stoatflow.timer-backend.type` etc. in `Properties`; in `streamsConfigOverrides` it replaces the whole YAML
+   `timer-backend` block.
 
 ```yaml
 stoatflow:
@@ -55,7 +60,9 @@ runtime:
   engine-wide, a WARN at startup for more `PLATFORM` lanes than cores).
 - **`stoatflow.commit-barrier`** — self-tuning barrier cadence: `interval-ms` (500 seed),
   `min-interval-ms`/`max-interval-ms` (150/5000), `timeout-ms` (60000; **must be > interval-ms**; cascades
-  to producer `transaction.timeout.ms`/`max.block.ms`/`delivery.timeout.ms`). Plus EMA/epoch-sizing knobs.
+  to producer `transaction.timeout.ms`/`max.block.ms` and bounds `delivery.timeout.ms`: this value under at-least-once;
+  under exactly-once it ends 5 s before `stoatflow.commit-stall.threshold-ms` — 40 s by default). Plus EMA/epoch-sizing
+  knobs.
 - **`stoatflow.state`** + **`stoatflow.rocks-db`** — `state.dir`, `state.uncommitted-max-bytes` (unset: derived from
   the heap — a quarter of the heap ceiling, 16–256 MiB, so every heap ≥ 1 GiB gets 256 MiB; an explicit value always
   wins; KS's default is a fixed 64 MiB), `state.interactive-query-isolation-level`

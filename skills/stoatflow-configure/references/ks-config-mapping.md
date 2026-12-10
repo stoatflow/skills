@@ -1,7 +1,8 @@
 # Kafka Streams config → StoatFlow
 
 StoatFlow keeps a **typed** config model (`StreamsConfig` data class + `Builder`) as canonical, plus a
-**complete Kafka Streams adapter skin** so a KS-keyed `Properties`/`Map` carries over (ADR-124).
+**complete Kafka Streams adapter skin** so a KS-keyed `Properties`/`Map` carries over (ADR-124); the same adapter
+takes every StoatFlow setting too.
 
 ## The adapter
 
@@ -10,8 +11,25 @@ StoatFlow keeps a **typed** config model (`StreamsConfig` data class + `Builder`
   `fromMap(...).build()`. A missing `application.id` throws `IllegalArgumentException` (KS throws
   `ConfigException`). `application.server` is validated at construction (`host:port`, `protocol://host:port`,
   `[ipv6]:port` or blank) and a malformed value throws `IllegalArgumentException` — Kafka Streams 4.4 does
-  the same (with `ConfigException`). `StreamsConfig.toProperties()` emits the resolved, masked config back as KS-keyed
-  `Properties` (for `/config` / diffing).
+  the same (with `ConfigException`). `StreamsConfig.toProperties()` writes every setting back (a setting with a KS key under
+  that key, every other under its `stoatflow.` path), so `fromProperties(config.toProperties())` rebuilds it — apart
+  from the client maps' secrets (masked), a class without a no-argument constructor, a RocksDB memory size that is not
+  a whole MiB (left out) and `stoatflow.config.strict` (read only, never written); a duration comes back as the whole
+  milliseconds the engine runs it with. It is not what the
+  runtime's `/config` serves.
+- **StoatFlow keys in `Properties`:** a setting's key is its full YAML path (`stoatflow.lanes.thread-type`);
+  constants in `io.stoatflow.core.config.StoatFlowConfigKeys` (`LANES_THREAD_TYPE`: path after `stoatflow.`,
+  `.`/`-` → `_`, upper case; `ALL` lists every key; `KAFKA_CONSUMER_PREFIX`, `KAFKA_PRODUCER_PREFIX`,
+  `KAFKA_RESTORATION_CONSUMER_PREFIX`, `KAFKA_ADMIN_PREFIX`, `TOPOLOGY_VALIDATION_PREFIX` for the open families).
+  `StreamsConfig.*_CONFIG` are the Kafka Streams keys only. Where a setting has both a KS key and a `stoatflow.`
+  path (`state.dir` / `stoatflow.state.dir`, `application.id` / `stoatflow.application-id`) either works; both set
+  must agree or `fromMap` throws `IllegalArgumentException` naming both. `stoatflow.kafka.consumer.X` =
+  `consumer.X` (likewise `producer.`, `admin.`, `stoatflow.kafka.restoration-consumer.X` = `restore.consumer.X`);
+  the same client key under both spellings must hold the same text. An unknown `stoatflow.` key WARNs naming the
+  nearest known key and is never forwarded to the clients (throws under `stoatflow.config.strict=true`);
+  `stoatflow.licence.*` is refused. An old bare spelling (`lanes.thread-type`, `topology.sub-topology-split`,
+  `state.versioned.*`, `changelog.*`, `fk-join.result-reads`, …) is refused with "'<old>' was renamed to '<new>'":
+  in `Properties` every StoatFlow key carries the `stoatflow.` prefix.
 - **Coverage — the 79-key KS-4.4.0 overlap:** typed mappings, class-name pluggables (serdes, the three
   exception handlers, `default.timestamp.extractor`, `default.client.supplier`, `rocksdb.config.setter`), and client prefixes
   (`consumer.` / `main.consumer.` / `restore.consumer.` / `producer.` / `admin.`). The KS `*_CONFIG` symbol
@@ -74,12 +92,12 @@ StoatFlow keeps a **typed** config model (`StreamsConfig` data class + `Builder`
   refuses it (KSC-138). Set it to `FailOnInvalidTimestamp` or `LogAndSkipOnInvalidTimestamp` to keep KS's refusal.
   Typed equivalent: `Builder.defaultTimestampExtractor(extractor | className)`; no YAML key.
 - **`num.stream.threads`** maps to the lane count (`numLanes`; default `max(2, CPU cores / 4)` per sub-topology).
-  The lanes run on `PLATFORM` threads by default; the StoatFlow-only key **`lanes.thread-type`** (`PLATFORM` |
-  `VIRTUAL`, case-insensitive; YAML `stoatflow.lanes.thread-type`, `Builder.laneThreadType(...)`) selects
+  The lanes run on `PLATFORM` threads by default; the StoatFlow-only key **`stoatflow.lanes.thread-type`** (`PLATFORM` |
+  `VIRTUAL`, case-insensitive; `StoatFlowConfigKeys.LANES_THREAD_TYPE`, `Builder.laneThreadType(...)`) selects
   `VIRTUAL` for many lanes doing blocking I/O. Kafka Streams has no such key — its stream threads are OS threads.
 
-So a ported KS `Properties` usually needs **no change**; for StoatFlow-only engine knobs use the typed
-`Builder` or `application.yaml`.
+So a ported KS `Properties` usually needs **no change**; for StoatFlow-only engine knobs add their
+`stoatflow.` keys to it, or use the typed `Builder` or `application.yaml`.
 
 ## Kafka client config — the layered merge
 
@@ -151,7 +169,10 @@ stoatflow:
   (KSC-93 — an EOS app must not ingest a transactional upstream's aborted batches; under ALO the key is
   user-settable).
 - Producer (always): `bootstrap.servers`, `retries=Integer.MAX_VALUE`, `max.block.ms` = barrier timeout,
-  `delivery.timeout.ms` = barrier timeout, `bootstrap.resolve.timeout.ms=0`.
+  `delivery.timeout.ms` = the barrier timeout under at-least-once; under exactly-once 5 s below
+  `stoatflow.commit-stall.threshold-ms` (45 s by default, so 40 s), at most the barrier timeout (the barrier timeout with the
+  stall check at `0`), never below `linger.ms + request.timeout.ms`,
+  `bootstrap.resolve.timeout.ms=0`.
 - Admin client: `bootstrap.resolve.timeout.ms=0`. On every client this pins synchronous bootstrap DNS
   resolution (Kafka Streams 4.4 forces the same, KAFKA-20939): an asynchronously resolving client whose
   resolution fails stays broken until rebuilt.

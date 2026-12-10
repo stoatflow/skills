@@ -10,8 +10,8 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
   operator that needs the new key's lane affinity — a grouped aggregation, any join, `toTable()`, or an
   explicit `repartition()` — the new key is serialized in-memory for lane-assignment hashing at that
   sub-topology boundary. A re-key alone does **not** open one (`selectKey → mapValues → to()` is a single
-  sub-topology; ADR-138, `topology.sub-topology-split: lazy` is the default), and since 1.0.0 neither
-  does `process()`/`processValues()` (`topology.processor-api-key-affinity: off`, matching Kafka
+  sub-topology; ADR-138, `stoatflow.topology.sub-topology-split: lazy` is the default), and since 1.0.0 neither
+  does `process()`/`processValues()` (`stoatflow.topology.processor-api-key-affinity: off`, matching Kafka
   Streams) — so such a topology needs no boundary key serde at all. The serde resolves from any declaration for THAT key — upstream
   first (`Consumed`, a `Repartitioned` flowed through), then downstream (`Repartitioned`, `Grouped`, a
   sink's `Produced`, an aggregation's `Materialized.withKeySerde`). A declaration only counts for the key
@@ -28,14 +28,14 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
   byte-array key from an unconfigured default, so "was it configured at all" is the signal.
   Every unresolved-or-inherited boundary WARNs naming the `'parent' → 'child'` edge, raised at
   **topology-compile** time — so the WARN fires under `TopologyTestDriver` too, with no broker. Promote
-  either to a build failure with `topology.validation.unresolved-boundary-key-serde` /
-  `topology.validation.inherited-boundary-key-serde` = `error` (default `warn`); all three severities are
+  either to a build failure with `stoatflow.topology.validation.unresolved-boundary-key-serde` /
+  `stoatflow.topology.validation.inherited-boundary-key-serde` = `error` (default `warn`); all three severities are
   decided at that same point, and `unresolved-…` reports nothing at ANY severity once a default key serde
   is configured (the default is then the answer).
 - **Joins and cogroups hash every input with one key serde** (A2.47): a table-table join, a stream-stream join and a
   cogroup decide or aggregate each key on one lane. StoatFlow resolves every input to one serde — a table-table join's
   from its left table, a stream-stream join's or cogroup's from the serde its inputs agree on, else (inputs declaring
-  different serdes) the default for all, which `unresolved-boundary-key-serde` reports. `topology.validation.stateful-merge-key-serdes`
+  different serdes) the default for all, which `unresolved-boundary-key-serde` reports. `stoatflow.topology.validation.stateful-merge-key-serdes`
   (default `error`, `warn` / `off` to opt out) refuses a topology where an input would hash a key differently. It
   fires where an input comes straight from a source topic, which keeps its `Consumed` key serde: a stream–stream join or
   cogroup of sources whose key serdes differ, once it runs in a sub-topology of its own (one of the sources also feeds
@@ -249,7 +249,7 @@ setting) and never reuse those three names.
 **Stores StoatFlow adds for a table-table join built without `Materialized`** (KSC-166; Kafka Streams computes these
 values from the join's inputs and keeps no store):
 - `<join name>-result-store` — given to a PK result by a prior-capturing `suppress` or an FK join with it as the left
-  table, to an FK result by any old-value consumer (or `fk-join.result-reads: materialize`). Named from the join
+  table, to an FK result by any old-value consumer (or `stoatflow.fk-join.result-reads: materialize`). Named from the join
   (`Named.as` / `TableJoined.as`, else the generated join name) — the name the join's store keeps when you add a
   `Materialized.with(...)`, which sets serdes only — explicit iff the join is named; values under
   `default.value.serde`. Queryable by name; `queryableStoreName()` stays `null` for a PK result.
@@ -376,7 +376,7 @@ again). A key added and deleted within one commit emits nothing — except behin
 result has no store (or a `filter`/`mapValues`/`transformValues` of one), which sends no old values: there every delete
 is emitted, so such a key sends a tombstone downstream never needed. Behind one whose result got its store on demand (a
 PK result: a prior-capturing `suppress` or an FK join with it as the left table; an FK result: anything that needs its
-old values, or `fk-join.result-reads: materialize`), the valve gets real old values.
+old values, or `stoatflow.fk-join.result-reads: materialize`), the valve gets real old values.
 Versioned `historyRetention` is retention **and** grace (older out-of-order records rejected).
 A versioned supplier in `Materialized.as(...)` makes any non-windowed key-value materialisation versioned
 (under the supplier's name): `table`/`toTable`, `KTable` `filter`/`mapValues`/`transformValues`, join results,
@@ -520,7 +520,7 @@ base and one is durably lost. **A lock cannot create the safe ordering, only mak
 it already exists.** It is unreachable while the key you *store under* is the key the record is *laned
 by*. Two shapes break that:
 
-1. A many-to-one re-key into a Processor API node under `topology.processor-api-key-affinity: off`
+1. A many-to-one re-key into a Processor API node under `stoatflow.topology.processor-api-key-affinity: off`
    (the default). Remedy: `repartition()` or `presumed`, never a lock. The provable case — a proven
    re-key into a node with a **writable** store — fails the build (`papi-key-affinity-presumed`,
    `error`); a Processor-API feeder, whose re-key is only presumed, warns
@@ -668,7 +668,7 @@ built-in DLQ handlers declare their `dlqTopic`; a deserialization handler's only
 topic, a production handler's only when it has a sink — is checked at `start()` with the static sink topics; a missing
 one refuses the start with `MissingOutputTopicException` (KSC-148). A handler class written to set a built-in DLQ
 handler from YAML should override `deadLetterTopics()` to return its delegate's. Opt-out (clusters relying on broker
-auto-creation only): `validation.validate-output-topics: false`.
+auto-creation only): `stoatflow.validation.validate-output-topics: false`.
 
 **Every `CONTINUE` is counted** (Kafka Streams `dropped-records` parity), whatever the handler logs:
 `stoatflow.dropped.records.total{reason=deserialization|processing|production}`, and the dead letters it sent as
@@ -751,15 +751,31 @@ carrying it replays, the first too, unasked. A handler that answers
 `CONTINUE` by type, such as Kafka Streams' documented one for `RecordTooLargeException`, so skips only the input record
 whose output failed. When the broker fails a whole batch with one error, the handler sees the batch's first record; each
 further record is asked about in a later replay round, from the poison-replay budget. An error Kafka reports as one
-shared object (no message of its own) is likewise asked about once per replay round. A send no handler is asked about —
+shared object (no message of its own) is likewise asked about once per replay round. A batch Kafka expires past the
+delivery timeout (5 s below `stoatflow.commit-stall.threshold-ms`, so 40 s with its default of 45 s) fails all its records with one
+`TimeoutException` ("Expiring N record(s) …"): when several records carry it, none is asked and the epoch replays. If
+Kafka split a batch during the transaction (a record over its topic's `max.message.bytes`: Kafka halves the refused
+batch down to that record, but a record of a few bytes can still share its batch, which then comes back refused until
+it expires), StoatFlow reads the topic's limit and from then on,
+for as long as the application runs, sends alone every record to that topic over it (the limit unreadable — no
+`DescribeConfigs` on the topic, WARNed — every record at least as large as the refused batch's largest), so the
+oversized one fails with its own `RecordTooLargeException` and its batch-mates go out with the epoch, after one
+replay. Records well within the limit never loop: Kafka halves their batch until they get through, whatever
+`batch.size`; a record that loops is over the limit by Kafka's upper size estimate (up to 17 bytes above its uncompressed
+size), which StoatFlow counts as over too. A producer from a custom `KafkaClientSupplier` without the `batch-split-total` metric is size-checked at every abort with a shared expiry (one WARN), against Kafka's own uncompressed size estimate, so an outage guards nothing; a loop only `snappy`'s growth of an incompressible record makes is then not settled and replays every delivery timeout. An expiry one record carries is its own, asked once the transaction aborted, unless it expired on the
+refused batch's partition: a batch queued behind the refused one expires with it, unsent, even with one record, so it
+replays unasked. A `TimeoutException` raised inside `send()` (a metadata or buffer wait) is the record's own, asked at
+once. This holds for outputs a handler is asked about (`requiresAsyncRouting()` true); an outage's expired outputs
+replay at full speed, an expired changelog record stops the epoch at its commit (below). A send no
+handler is asked about —
 a changelog record, a dead letter, an output under `requiresAsyncRouting() == false` — that fails on its own stops the
 epoch at its commit, offsets held, its topic named, with advice that fits its failure
 (a timestamp refusal on an output adds that a handler routing asynchronous failures — `requiresAsyncRouting()` true, a
 custom handler by default or the default one with a `dlqTopic` — would be asked, and its `CONTINUE` skips the record;
 under exactly-once one a replay reads again, never an output with no source record — a window's final result, a
 punctuator's output — where a `CONTINUE` stops the application too): a size or timestamp refusal
-fails again after the restart until fixed; a send past the delivery timeout (`stoatflow.commit-barrier.timeout-ms`, a
-broker outage) goes through on the restart once the brokers recover (KSC-151); a send to a topic missing from the
+fails again after the restart until fixed; a send past the delivery timeout (under exactly-once 40 s by default, 5 s below
+`stoatflow.commit-stall.threshold-ms`; under at-least-once `stoatflow.commit-barrier.timeout-ms`; a broker outage) goes through on the restart once the brokers recover (KSC-151); a send to a topic missing from the
 cluster fails the same way, after that timeout — create the topic, or fix its name (a missing ACL is no timeout: Kafka
 refuses the send at once with an authorization error, `FATAL`). These rules hold whenever
 the failure arrives, during the commit's own flush or abort too: a transaction abort then still replays, also one the

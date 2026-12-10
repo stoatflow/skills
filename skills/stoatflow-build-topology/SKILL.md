@@ -70,7 +70,7 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
 - **Default guarantee is `EXACTLY_ONCE`** — output, changelog, and offsets commit atomically on the commit
   barrier. Don't assume at-least-once behavior. (Set `at_least_once` in config if you need it.)
 - **A re-key does NOT create a sub-topology by itself** (ADR-138, default
-  `topology.sub-topology-split: lazy`). StoatFlow opens an in-memory repartition boundary only where a
+  `stoatflow.topology.sub-topology-split: lazy`). StoatFlow opens an in-memory repartition boundary only where a
   re-keyed record reaches an operator that needs the new key's lane affinity — a grouped aggregation, any
   join, `toTable()` — or at an explicit `repartition()`. This matches Kafka Streams' rule for
   materialising a repartition topic. **Consequence for advice you give:** if a user relies on a re-key to
@@ -78,7 +78,7 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
   them to insert an explicit `repartition()` — the same idiom as in KS. Genuinely null keys are
   round-robined across lanes, so they are unaffected; an empty non-null key is not.
 - **`process()` / `processValues()` do NOT get key affinity after a re-key** (since 1.0.0, default
-  `topology.processor-api-key-affinity: off`). This matches Kafka Streams, which never repartitions
+  `stoatflow.topology.processor-api-key-affinity: off`). This matches Kafka Streams, which never repartitions
   before a Processor API node even when it has connected stores. **Consequence for advice you give:**
   after a **many-to-one** re-key (several old keys collapsing onto one new key), two records with the
   same new key can be processed concurrently on different lanes, so per-key state in that node is not
@@ -92,7 +92,7 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
   chained processors fail the build; they do not, and Kafka Streams runs them too. The three
   remedies, in order: insert `repartition()` before the node (in StoatFlow that is an **in-memory**
   boundary, not a Kafka topic — never advise avoiding it on cost grounds); set
-  `topology.processor-api-key-affinity: presumed` to restore the boundary everywhere; or stop keying the
+  `stoatflow.topology.processor-api-key-affinity: presumed` to restore the boundary everywhere; or stop keying the
   store by the post-re-key key. An **injective** (1:1) re-key is safe with no boundary — StoatFlow lanes
   by the *old* key — and a node that declares a timer keeps its boundary regardless.
 - **A store key the processor computes** (a region, a customer id, a fixed `"summary"` — not `record.key()`) is
@@ -123,7 +123,7 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
   `max(2, CPU cores / 4)` per sub-topology, twice that up to the cores for a table-table join's merge chain, on
   `PLATFORM` threads; `withNumberOfLanes(n)` for one sub-topology), a
   virtual-partition count independent of the topic's Kafka partitions. Blocking I/O in a processor: many lanes
-  with `lanes.thread-type: VIRTUAL`. Never suggest `replicas: N`.
+  with `lanes.thread-type: VIRTUAL` (in a `:core` `Properties`: `stoatflow.lanes.thread-type`, constant `StoatFlowConfigKeys.LANES_THREAD_TYPE`). Never suggest `replicas: N`.
 - **Handle `null` values (tombstones)** — mappers/predicates/foreach receive `null` values on KTable
   changelog streams; StoatFlow does not filter them. A serde must round-trip `null` cleanly.
 - **Aggregators must be pure** — build and return a **new** aggregate; never mutate the incoming one in

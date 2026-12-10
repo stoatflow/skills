@@ -91,7 +91,7 @@ measured on the **watermark**, not KS's task stream time (KSC-119: `Duration.ZER
 advance). A join or `groupBy` reads an `untilWindowCloses` / `untilTimeLimit` table through its value getter — a
 buffered key reads its value from before it was buffered — and gets that value as the old value of each emission
 (KSC-127: KS uses the latest update's); its `queryableStoreName()` is `null`. An `untilBarrier()` table keeps its
-source's store and reads the source's current value. The buffer's changelog **follows the global `changelog.num-partitions` by default**, like
+source's store and reads the source's current value. The buffer's changelog **follows the global `stoatflow.changelog.num-partitions` by default**, like
 every other store — no surface carries its own default — so set
 `.withChangelogNumPartitions(n)` only on a measurement. See `references/serdes-state-stores.md`.
 `untilWindowCloses` needs a windowed ancestor — on a non-windowed table it throws `TopologyValidationException`
@@ -140,7 +140,7 @@ on each source of an alignment group. Semantics (not Flink's fetch pause):
   at the risk of its later records being late.
 - **Idleness is required**: an aligned source with no idleness timeout (global `watermark.idleness-timeout-ms: 0` and
   no `withIdleness`, a custom `idlenessTimeout()` of zero, `withIdleness(FOREVER)`) fails the build —
-  `alignment-idleness-off`, `error` by default (`topology.validation.alignment-idleness-off: warn|off` to override).
+  `alignment-idleness-off`, `error` by default (`stoatflow.topology.validation.alignment-idleness-off: warn|off` to override).
 - `updateInterval` (1 s default; the smallest across sources wins) bounds how far a newly-ahead partition overshoots.
 - The `TopologyTestDriver` does not model alignment; the two rules do run there (compile time).
 

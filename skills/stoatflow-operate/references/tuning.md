@@ -59,7 +59,14 @@ stoatflow:
 ```
 
 Lower the bounds for latency-sensitive work; raise them for throughput (fewer, larger transactions).
-`timeout-ms` cascades to the producer's `transaction.timeout.ms` / `max.block.ms` / `delivery.timeout.ms`.
+`timeout-ms` cascades to the producer's `transaction.timeout.ms` / `max.block.ms` and bounds its `delivery.timeout.ms`:
+`timeout-ms` itself under at-least-once; under exactly-once it ends 5 s before `stoatflow.commit-stall.threshold-ms`
+(40 s by default, never below `linger.ms` + `request.timeout.ms`, about 30 s), so a batch the commit waits for expires
+before the stall watchdog stops the app, when the epoch's records left within about 3 s of its barrier (later, the
+watchdog stops it first and the restart resolves it). Expired outputs under a production handler that routes
+asynchronous failures (a custom one, or the default one with a dead-letter topic) then replay their epoch in place; an
+expired changelog record, dead letter or output under any other handler stops the app with the offsets held. To ride out a longer broker outage raise the
+threshold and `timeout-ms` together (the threshold must stay below it).
 Epoch size (`commit-barrier.max-epoch-records`, default no cap) normally stays untouched.
 
 ## Memory & uncommitted state

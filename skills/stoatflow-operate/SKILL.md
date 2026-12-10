@@ -114,7 +114,7 @@ reference for the full behaviour and the embedded-`:core` caveat.
 
 - **Lanes:** `stoatflow.lanes.count` (default `max(2, CPU cores / 4)` per sub-topology, on `PLATFORM` threads) —
   start at the default; raise toward the cores when a CPU-bound stateful sub-topology lags while the CPU is idle;
-  4×–8× cores with `lanes.thread-type: VIRTUAL` for blocking I/O. Fixed at startup; decoupled from partitions.
+  4×–8× cores with `lanes.thread-type: VIRTUAL` for blocking I/O (in a `:core` `Properties`: `stoatflow.lanes.thread-type`). Fixed at startup; decoupled from partitions.
 - **Goal recipes** (low latency, high throughput, resource saver, blocking I/O, …) with measured trade-offs:
   references/tuning.md → Goal recipes.
 - **Commit cadence self-tunes** between `commit-barrier.min-interval-ms` / `max-interval-ms` — you set the
@@ -286,7 +286,7 @@ stop dispatch for every source — shorten the punctuator's store part or move t
 - [ ] `/health/ready` (readiness) + `/health/live` (liveness) + a generous `startupProbe`.
 - [ ] `/metrics` scraped; alerts on lag / commit stalls / errors / restoration.
 - [ ] Output topics created before the start — every sink topic and every DLQ topic: a missing one refuses the start
-      (`MissingOutputTopicException`, naming it; `validation.validate-output-topics`, on by default). Topics a
+      (`MissingOutputTopicException`, naming it; `stoatflow.validation.validate-output-topics`, on by default). Topics a
       `TopicNameExtractor` picks per record are not checked — create those too.
 - [ ] Exception + deserialization handlers chosen; DLQ monitored.
 - [ ] Output timestamps within the output topics' `message.timestamp.after.max.ms` (one hour by default since Kafka

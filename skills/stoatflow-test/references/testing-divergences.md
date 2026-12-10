@@ -11,7 +11,7 @@ exactly as the real engine deserializes at the source and serializes at the sink
 20260803/20260804, also serializes keys crossing **sub-topology boundaries** — which, since ADR-138, open
 only where a re-keyed record reaches an operator needing key affinity (aggregation, join, `toTable()`)
 or an explicit `repartition()`, not at every re-key, and since 1.0.0 **not** at `process()` /
-`processValues()` either (`topology.processor-api-key-affinity` defaults to `off`) — with the same
+`processValues()` either (`stoatflow.topology.processor-api-key-affinity` defaults to `off`) — with the same
 resolved boundary serde on the record path AND the window-close/suppress/punctuator emission path, so an
 unresolvable re-keyed boundary raises `LaneKeySerializationException` in the test as in production. (It
 used to run in
@@ -20,7 +20,7 @@ gained a last-resort step — inheriting the nearest declaration from before the
 `default.key.serde` was never configured — that exception is reached less often; it still fires when the
 re-key changes the key *type*, because the inherited serde then cannot encode the new key.
 
-- **`topology.validation.<rule-id>` is `TopologyTestDriver`-visible.** The rules are raised at
+- **`stoatflow.topology.validation.<rule-id>` is `TopologyTestDriver`-visible.** The rules are raised at
   topology-compile time, not at engine start, so a rule set to `error` fails driver construction with no
   broker — naming every offending site in one message. A rule at `warn` reaches the driver too: the
   line is logged as the driver builds the topology, so a suite that was silent about a
@@ -29,7 +29,7 @@ re-key changes the key *type*, because the inherited serde then cannot encode th
   feeding a Processor API node with a writable store). Its sibling `papi-key-affinity-presumed-chain`
   (the feeder is itself a Processor API node, so the re-key is only presumed) and the two boundary-serde
   rules default to `warn`. A previously-green KS-ported suite CAN start failing at driver construction
-  because of this; the fix is `repartition()`, `topology.processor-api-key-affinity: presumed`, or
+  because of this; the fix is `repartition()`, `stoatflow.topology.processor-api-key-affinity: presumed`, or
   re-keying the store — not silencing the rule without reading it.
 
 - **The exactly-once store checks judge the declared store, not the in-memory stand-in** (KSC-126). Every store
@@ -193,7 +193,7 @@ the driver's default on every construction path; Kafka Streams' driver picks a r
 temporary directory per instance. The id is what `context.applicationId()` reports and what app-scoped internal names
 (and a mock schema registry's subjects) start with — set `application.id` when a test needs its own, and in tests that
 share a `mock://` scope without dropping it, or their subjects meet. A `StreamsConfig` built from `Properties` still
-requires one, as in Kafka Streams. A split setting (`topology.sub-topology-split`, `topology.processor-api-key-affinity`)
+requires one, as in Kafka Streams. A split setting (`stoatflow.topology.sub-topology-split`, `stoatflow.topology.processor-api-key-affinity`)
 the `Properties` do not name is the one the topology was built with (`TopologyConfig`), as for a constructor given no
 config; a `StreamsConfig` passed to the driver sets both itself.
 

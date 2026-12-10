@@ -101,7 +101,7 @@ Legal `type` values: `kv`, `kv-timestamped`, `window`, `window-timestamped`, `wi
 | `count` / `reduce` / `aggregate` (KTable aggregation) | `kv-timestamped` |
 | `builder.table(...)` source / `toTable()` / `KTable` operator store | `kv-timestamped` |
 | Foreign-key-join or table-table join **result** store | `kv-timestamped` |
-| FK join result built **without** `Materialized` (`KTABLE-FK-JOIN-OUTPUT-STATE-STORE-NNNNNNNNNN`) | `source.ignoreStores` when the StoatFlow join computes its result on read (the default); `kv-timestamped` with `sfName: <join name>-result-store` when it keeps a store (an old-value consumer — `groupBy`, `toChangeStream`, an `untilTimeLimit`/`untilWindowCloses` `suppress`, a PK join's outer side, an FK join's left table — or `fk-join.result-reads: materialize`) |
+| FK join result built **without** `Materialized` (`KTABLE-FK-JOIN-OUTPUT-STATE-STORE-NNNNNNNNNN`) | `source.ignoreStores` when the StoatFlow join computes its result on read (the default); `kv-timestamped` with `sfName: <join name>-result-store` when it keeps a store (an old-value consumer — `groupBy`, `toChangeStream`, an `untilTimeLimit`/`untilWindowCloses` `suppress`, a PK join's outer side, an FK join's left table — or `stoatflow.fk-join.result-reads: materialize`) |
 | `windowedBy(TimeWindows/SlidingWindows).aggregate` | `window-timestamped` |
 | `windowedBy(SessionWindows).aggregate` | `session` |
 | Stream-stream join window stores (`-this-join-store`, `-other-join-store`, `KSTREAM-JOINTHIS-…`) | `join-window` — `window-duplicates` is refused for these names, and for a StoatFlow `sfName` ending `-left-store` / `-right-store`. A buffer named by a store supplier keeps that name on both sides, which the tool cannot recognise: declare it `join-window` yourself (as `window-duplicates` its values would decode wrongly after cutover). `recordHeaders: true` **only** if the KS app ran `dsl.store.format=headers` or in-memory join stores; **never** for the default PLAIN format (its buffers dropped the headers locally, while the 4.3+ changelog still carries them — migrating them would decode the first post-cutover match against the input's schema id). `plan` WARNs on every `join-window` with `recordHeaders: true`, and notes one left at `false` whose changelog carries headers (right for PLAIN; a HEADERS or in-memory app with header-mode join serdes needs `true`) |
@@ -160,7 +160,7 @@ force `Consumed.materializeFromSourceTopic(true)`. `plan` resolves and prints th
 ## Cutover runbook
 
 1. **Prepare (KS running):** port the code; name all migrated stores explicitly; build the ported topology
-   once with `topology.validation.declared-serde-over-default=error` (a `TopologyTestDriver` run suffices) and
+   once with `stoatflow.topology.validation.declared-serde-over-default=error` (a `TopologyTestDriver` run suffices) and
    declare the serde at every site it lists — StoatFlow uses an upstream serde where KS used a differing
    default at `groupByKey(Grouped)`, stream-stream joins, cogroup and `merge`, and the tool copies KS's bytes
    without seeing the app's serdes; mark OnWindowClose aggregation stores `emitFrontier: true`; write

@@ -16,7 +16,7 @@ Interfaces are `io.stoatflow.core.processor.*`.
 ### Key affinity after a re-key (read before advising on per-key state)
 
 Since 1.0.0 a Processor API node does **not**, by itself, require key affinity
-(`topology.processor-api-key-affinity: off`) — matching Kafka Streams, which never repartitions before
+(`stoatflow.topology.processor-api-key-affinity: off`) — matching Kafka Streams, which never repartitions before
 `process()` / `processValues()` even with connected stores.
 
 - **Injective (1:1) re-key, or no re-key**: nothing changes. StoatFlow lanes by the *old* key, so
@@ -50,7 +50,7 @@ cross-barrier window with no re-key anywhere — it is computed at runtime. See
 `references/serdes-state-stores.md` § Multi-key atomicity.
 
 Remedies, in order: `repartition()` before the node (**in-memory in StoatFlow, not a Kafka topic**),
-`topology.processor-api-key-affinity: presumed`, or don't key store state by the post-re-key key.
+`stoatflow.topology.processor-api-key-affinity: presumed`, or don't key store state by the post-re-key key.
 Two further consequences of `off`: a node whose boundary is elided joins the **upstream** sub-topology
 and inherits its lane count, and elided boundaries at storeless nodes are logged once at `INFO`.
 
@@ -136,7 +136,7 @@ processors sharing a store into one subtopology — with no re-key between them 
 that only reads the store (a join) is not moved. Processor API nodes that connect one store from **different
 sub-topologies** (a re-key between them) can lose an update under either guarantee — their lanes cross barriers at
 different times. StoatFlow places nodes by key (KS forces them together, KAFKA-20464), so the build WARNs:
-`topology.validation.presumed-cross-sub-topology-write` (default `warn`). Only one of them writes (the rest read)?
+`stoatflow.topology.validation.presumed-cross-sub-topology-write` (default `warn`). Only one of them writes (the rest read)?
 Nothing is lost — set it `off`. A punctuator counts as a writer: its exclusive work (below) pauses only its own
 sub-topology, so the other one's lanes keep writing meanwhile. Otherwise connect the store from one sub-topology, or let
 one processor own it and forward what the others need. The same shape among DSL writers is refused.
@@ -144,7 +144,7 @@ one processor own it and forward what the others need. The same shape among DSL 
 **Cross-lane reads of `lruMap` / in-memory versioned stores.** Every other built-in store is read as of the reading
 lane's commit under `exactly_once`; these two write directly and their reads are live. A Processor API node that
 **may** read one across lanes — from a punctuator (or a node downstream of one in its sub-topology) while record lanes
-write it, or from another sub-topology than its writer — gets `topology.validation.presumed-cross-lane-read`
+write it, or from another sub-topology than its writer — gets `stoatflow.topology.validation.presumed-cross-lane-read`
 (default `warn`); a global or read-only such store counts as read by every lane. Fix: a default store supplier or
 `persistentVersionedKeyValueStore`, or `at_least_once`; `off` if the processor never reads it that way. A DSL join
 doing the same is refused (`KSC-126`, `references/windowing-joins.md`), as is a DSL node reading one on the punctuation
@@ -372,12 +372,12 @@ rethrown untouched).
   differ but land on the same lane are no split and never reported; every split counts
   `stoatflow.timer.lane.mismatch.total{processor}`.
 - **Runtime guard:** a timer registered/deleted for the key being processed that picks another lane. Verdict =
-  `timer.lane-affinity.guard` (YAML `stoatflow.processing.timer-lane-affinity-guard`): `error` (default — logs at
+  `stoatflow.processing.timer-lane-affinity-guard`: `error` (default — logs at
   ERROR and throws `TimerLaneAffinityException`, `io.stoatflow.core.exception`; bypasses `processing.exception.handler`,
   epoch aborts, offsets held; the timer is not registered, and one caught by user code — around the timer call or
   upstream around `context.forward` — is rethrown once that processor returns and again at the record's end) | `warn` (WARN once per processor, timer registers) | `off`.
 - **Sampled check:** first 64 records per processor and lane, then 1 in 4,096, re-serialize the key before `process`.
-  Verdict = `timer.lane-affinity.sampled-check` (YAML `stoatflow.processing.timer-lane-affinity-sampled-check`):
+  Verdict = `stoatflow.processing.timer-lane-affinity-sampled-check`:
   `warn` (default — WARN once per processor, every split counted, app keeps running) | `error` (fatal) | `off`.
   Warn by default because it also judges processors that never time the record's own key, and some encodings
   legitimately differ from a re-serialization (evolved Schema Registry id, JSON from another producer). Both checks
@@ -413,7 +413,7 @@ fails the start) keeps every timer in memory with no bound on the total, loads n
 changelog at every start and in-place restart (slow start-up for many timers; with the changelog or state restoration
 off its timers are lost at every restart). `loadIntervalMs` / `load-interval-ms` no longer exist. Pick it in YAML
 (`stoatflow.timer-backend.type` + its keys) or in code: `StreamsConfig.builder(appId, servers).timerBackend(TimerBackend.InMemory())`
-— no Properties/Map key, so after `StreamsConfig.fromProperties(props)` chain `.timerBackend(...)`; under the runtime,
+— or `stoatflow.timer-backend.type` etc. in `Properties`; under the runtime,
 `streamsConfigOverrides { timerBackend(...) }` replaces the whole YAML `timer-backend` block. From Java the
 `changelogEnabled` argument comes first: `new TimerBackend.InMemory(true, Duration.ofSeconds(30))`.
 
