@@ -71,6 +71,12 @@ target:                       # the StoatFlow app you migrate TO
                                       # The tool cannot read the app's topology, and a changelog seeded at
                                       # the wrong count is not repairable in place.
   replicationFactor: 3
+  changelogTopicConfigs:              # optional topic configs for every changelog the tool creates: the SF app's
+    min.insync.replicas: 2            #   stoatflow.changelog.topic-configs (KS topic.*), same values, or the app
+                                      #   WARNs about the difference. extraTopicConfigs wins per store. No changelog
+                                      #   is created with age or size deletion: cleanup.policy with delete and a
+                                      #   limited retention.ms / retention.bytes are left out here (plan lists them;
+                                      #   set them by hand after sign-off). Window/session stores: runbook step 10.
 stores:
   - ksName: order-totals              # KS store name  → changelog {ks-app}-order-totals-changelog
     sfName: order-totals              # SF store name  (default = ksName; differs if the port renamed a store)
@@ -176,6 +182,12 @@ force `Consumed.materializeFromSourceTopic(true)`. `plan` resolves and prints th
    `stoatflow.restoration.*`; `/health/ready` gates traffic until both are done); confirm `/offsets`; **required IQ spot-check** against the still-stopped KS state.
 8. **Validate & switch** — bounded side-by-side output inspection, then point downstream at the SF outputs.
 9. **Retire** — after sign-off: delete the KS deployment, group, and internal topics.
+10. **Turn on age deletion** (window/session stores) — the tool creates their changelogs `compact` / unlimited, so the
+   broker cannot delete windows before StoatFlow has read them; until this step they only grow, and each start WARNs.
+   Only once the app has caught up with its input (the broker deletes by wall clock, the store by event time):
+   restart once with `stoatflow.changelog.reconcile-topic-configs: true` (needs `AlterConfigs`): they get
+   `compact,delete` and the store's retention + 1 day. Never on for the first start — the broker could delete old
+   windows while the store still restores from them.
 
 **Rollback line:** before step 7 the KS side is untouched (the tool only *reads* KS topics), so rollback =
 restart KS and delete the seeded SF topics/group. **The point of no return is the first StoatFlow

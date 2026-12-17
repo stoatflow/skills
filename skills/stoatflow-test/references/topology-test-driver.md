@@ -6,12 +6,14 @@ thread-safe** — one instance per test.
 
 ## Construction
 
-| Factory / ctor | Use |
+Six constructors — Kafka Streams' four plus two taking a `StreamsConfig` — are the only way in, for `builder.build()` and a Processor API `Topology`
+(`addSource`/`addProcessor`/`addSink`) alike. Each driver takes its own copy of the topology's processors and stores.
+
+| Constructor | Use |
 |---|---|
-| `TopologyTestDriver.fromBuilder(builder[, config][, initialWallClockTime])` | **Recommended** — DSL `StreamsBuilder`; captures processor + state-store registries |
-| `TopologyTestDriver.fromTopology(topology[, config][, initialWallClockTime])` | Processor-API `Topology` (`addSource`/`addProcessor`/`addSink`) |
-| `TopologyTestDriver(topology)` / `(topology, StreamsConfig)` / `(topology, StreamsConfig, Instant)` | KS-shaped |
-| `TopologyTestDriver(topology, Properties)` / `(topology, Properties, Instant)` / `(topology, Instant)` | KS-shaped; `Properties` route through `StreamsConfig.fromProperties(props).build()`, so every KS key and every `stoatflow.` key (`StoatFlowConfigKeys`) applies. A missing `application.id` / `bootstrap.servers` (neither it nor `stoatflow.application-id` / `stoatflow.bootstrap-servers` set) is filled in on a copy, as in Kafka Streams — an empty `Properties` works (KSC-155) |
+| `TopologyTestDriver(topology)` / `(topology, Instant)` | The topology's built settings, ByteArray default serdes |
+| `TopologyTestDriver(topology, StreamsConfig)` / `(topology, StreamsConfig, Instant)` | A typed config (`STRING_CONFIG`, or `StreamsConfig.builder(...)`) |
+| `TopologyTestDriver(topology, Properties)` / `(topology, Properties, Instant)` | `Properties` route through `StreamsConfig.fromProperties(props).build()`, so every KS key and every `stoatflow.` key (`StoatFlowConfigKeys`) applies. A missing `application.id` / `bootstrap.servers` (neither it nor `stoatflow.application-id` / `stoatflow.bootstrap-servers` set) is filled in on a copy, as in Kafka Streams — an empty `Properties` works (KSC-155) |
 
 Bundled config: `TopologyTestDriver.STRING_CONFIG` (String default serdes). Without a config the driver uses
 ByteArray default serdes (production's defaults). Every `TopologyTestDriver` path's default `application.id` is
@@ -57,9 +59,9 @@ the producer or broker stamps it), counted as `stoatflow.sink.records.negative.t
 | Method | Fires |
 |---|---|
 | `advanceWatermark(newWatermark: Long)` | event-time timers (at the current watermark too: an advance that does not move it fires only the timers already due), `STREAM_TIME` punctuators, window closes past end+grace, suppress flush, `STREAM_TIME` scheduled sources (the first advance fires one — unless it starts at `ScheduledStart.NEXT_INTERVAL` and the first watermark is not a multiple of its interval; later ones fire it once per advance that reaches a multiple of its interval — once for a multi-interval jump, `Long.MAX_VALUE` included) |
-| `advanceWallClockTime(duration: Duration)` | processing-time timers, the event-time timers already due at the current watermark (as the engine's wall-clock tick), `WALL_CLOCK_TIME`/cron punctuators + scheduled sources (an interval source is due at start, so the first advance fires it — unless it starts at `NEXT_INTERVAL`; then once per advance that passes its next interval; cron once per advance that passes an occurrence), then `commitBarrier()`; also moves `currentSystemTimeMs()` / `currentProcessingTime()` in user code |
+| `advanceWallClockTime(duration: Duration)` | first, with `commit-per-pipe` on, the watermark rise of an input quiet past its idleness timeout leaving the minimum (window closes, event-time timers, `STREAM_TIME` punctuators — what `advanceWatermark` fires) — only while another input is still active: with every input idle the watermark holds; then processing-time timers, the event-time timers already due at the current watermark (as the engine's wall-clock tick), `WALL_CLOCK_TIME`/cron punctuators + scheduled sources (an interval source is due at start, so the first advance fires it — unless it starts at `NEXT_INTERVAL`; then once per advance that passes its next interval; cron once per advance that passes an occurrence), then `commitBarrier()`; also moves `currentSystemTimeMs()` / `currentProcessingTime()` in user code |
 | `commitBarrier()` | commits the epoch (stores + changelogs) and flushes barrier-gated suppress buffers (`untilBarrier`, `emit.mode: on-barrier`); emits nothing from caches — every update was already forwarded |
-| `triggerScheduledSource(name)` | fires a scheduled emitter once without advancing time or moving its schedule; `forward(k, v)` there stamps the current watermark for a `STREAM_TIME` source (the wall clock before the first watermark), the wall clock otherwise. Every fire serializes each forwarded key with the source's key serde, as the engine does to pick a lane, and a timer armed downstream for that key is checked against those bytes (`stoatflow.processing.timer-lane-affinity-guard`) — a serde that cannot serialize the key (a `String` key with no `keySerde` and no `default.key.serde`) fails the fire here as in production. That failure, like an emitter that throws, goes to `processing.exception.handler` with the `__scheduled_source` context: the default handler throws from the call; CONTINUE writes its dead letters and keeps what was forwarded before |
+| `triggerScheduledSource(name)` | fires a scheduled emitter once without advancing time or moving its schedule; `forward(k, v)` there stamps the current watermark for a `STREAM_TIME` source (the wall clock before the first watermark), the wall clock otherwise. Every fire serializes each forwarded key with the source's key serde, as the engine does to pick a lane, and a timer armed downstream for that key is checked against those bytes (`stoatflow.processing.timer-lane-affinity-guard`) — a serde that cannot serialize the key (a `String` key with no `keySerde` and no `default.key.serde`) fails the fire here as in production. That failure, like an emitter that throws, goes to `processing.exception.handler` with a `null` record and a context labelled `__scheduled_source` (`ProcessingContext.sourceTopic`): under the default handler the call throws a `StreamsException` with the original as its cause; RESUME writes its dead letters and keeps what was forwarded before |
 | `getCurrentWatermark()` / `getWallClockTime()` | inspect |
 | `pause()` / `unpause()` / `isPaused()` | paused: `pipeInput` throws, both advances move their clock but fire nothing; `unpause()` fires each clock that moved once, at its current time (watermark first, then wall clock + commit) — as the engine catches up when it resumes; a clock that did not move still fires its timers already due (event-time at the watermark, processing-time at the wall clock, then a commit), each once; a no-op on a driver that is not paused |
 
@@ -76,14 +78,26 @@ constructor-time instance is the node's **punctuator instance** (KSC-160): `proc
 on the first piped record, so a punctuator never sees `process()`'s fields and a node with input counts two `init()`
 calls (`testing-divergences.md`).
 
+**What a FAIL throws** — Kafka Streams' shapes, always a `StreamsException` with the original exception as its cause,
+never the raw exception: a `process()` failure → `ProcessingFailureException` from `pipeInput`; a punctuator, timer or
+scheduled source → a `StreamsException` naming it, from the `advance*` / `triggerScheduledSource` call; a source
+deserializer → `DeserializationFailureException`; a sink serializer or partitioner → `ProductionFailureException`. Assert
+`StreamsException` and then its `cause`; `assertThrows<IllegalStateException>` around `pipeInput` fails. A processor that
+catches such a failure from `context.forward(…)` and rethrows it in an exception of its own changes the cause only: a plain
+`StreamsException`, the processor's exception its cause, the original failure beneath that.
+
 A punctuator that throws — including a `forward` to a child name that does not exist — goes to
-`processing.exception.handler`, as in production: the default handler makes the `advance*` call throw; a CONTINUE
-handler logs it (and surfaces any dead letters) and the driver carries on. A timer whose `onTimer` throws, or whose key
-fails to deserialize at fire time, is routed the same way (`__timer` context; the decoded key, or the raw key bytes if
+`processing.exception.handler`, as in production, with a `null` record, `topic()` `null` and partition / offset `-1`
+(Kafka Streams' arguments): the default handler makes the `advance*` call throw; a RESUME
+handler logs it (and surfaces any dead letters) and the driver carries on. What the punctuator forwarded before the
+throw reaches the output topics first, as in production and in Kafka Streams' driver: a RESUME test of a drain
+loop that throws on its third entry reads two records and finds the third entry still in the store. A timer whose `onTimer` throws, or whose key
+fails to deserialize at fire time, is routed the same way (label `__timer`; a record with the decoded key, or the raw key bytes if
 decoding failed). On FAIL the `advance*` call throws after every due timer has fired, so one failing timer does not
-hide the rest. A failure downstream of what a callback forwards reports the engine's synthetic source topic —
+hide the rest. A failure downstream of what a callback forwards has no source coordinates either (`topic()` `null`, `-1`
+/ `-1`), as in production; StoatFlow's label for it is on `ProcessingContext.sourceTopic` (🆕 KSC-169, cast the context) —
 `__punctuator`, `__timer`, `__watermark` (a window closed on a watermark advance), `__barrier` (an `untilBarrier`
-flush), `__scheduled.<name>` — so a handler branching on `ErrorHandlerContext.topic()` behaves as in production. A `null` timer key is rejected at registration (`IllegalArgumentException`), as in the engine.
+flush), `__scheduled.<name>` (a record that source emitted). A `null` timer key is rejected at registration (`IllegalArgumentException`), as in the engine.
 **Timer headers** (🆕) work as in production: a timer fires with the arming record's headers plus those its
 registration passed (`TimerContext.headers()`), and a header-mode key serde (or a fake of one) keys timers that decode.
 **Named timers** (🆕 `registerEventTimeTimer(key, name, ts)` etc.) work as in production: a re-registration moves
@@ -140,6 +154,10 @@ through them writes empty headers, `compute`/`merge` keep the existing ones) ·
 · generic `getStateStore<S : StateStore>(name)` · `getAllStateStores(): Map<String, StateStore>` ·
 `producedTopicNames(): Set<String>`.
 
+Every store runs in memory in the driver, but `store.persistent()` answers the kind it was **declared** as — `true`
+for `Stores.persistent*` and a DSL store left to the default store type, `false` for `Stores.inMemory*`, `lruMap` and
+`Materialized.StoreType.IN_MEMORY` — as in production and Kafka Streams' own driver.
+
 ## Interactive Queries v2
 
 `driver.query(StateQueryRequest)` (🆕 — KS's driver has none) runs an IQv2 request through the engine's own dispatcher, so
@@ -154,6 +172,6 @@ live). Unknown store → `UnknownStateStoreException`; a closed driver throws.
 ## Lifecycle
 
 ```kotlin
-@BeforeEach fun setUp() { driver = TopologyTestDriver.fromBuilder(builder, STRING_CONFIG) }
+@BeforeEach fun setUp() { driver = TopologyTestDriver(builder.build(), STRING_CONFIG) }
 @AfterEach  fun tearDown() { driver.close() }
 ```

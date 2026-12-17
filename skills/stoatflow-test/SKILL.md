@@ -39,9 +39,8 @@ builder.stream<String, String>("input")
     .mapValues { v -> v.uppercase() }
     .to("output")
 
-// Recommended factory — captures the processor + state-store registries.
-val driver = TopologyTestDriver.fromBuilder(builder, TopologyTestDriver.STRING_CONFIG)
-// KS-shaped ctors also work: TopologyTestDriver(topology, props) / (topology, props, Instant)
+// Kafka Streams' constructors are the only way in: (topology[, StreamsConfig | Properties][, Instant]).
+val driver = TopologyTestDriver(builder.build(), TopologyTestDriver.STRING_CONFIG)
 
 val input  = driver.createInputTopic("input",  Serdes.String(), Serdes.String())
 val output = driver.createOutputTopic("output", Serdes.String(), Serdes.String())
@@ -52,9 +51,9 @@ assertThat(output.readValue()).isEqualTo("HELLO")
 driver.close()
 ```
 
-- **Factories:** `fromBuilder(builder[, config][, initialWallClockTime])` (DSL) /
-  `fromTopology(topology, …)` (Processor API). Bundled configs `STRING_CONFIG` and `DEFAULT_CONFIG`
-  (ByteArray serdes).
+- **Constructors:** `TopologyTestDriver(topology)`, `(topology, StreamsConfig)`, `(topology, Properties)`, each
+  ± an `Instant` (the initial wall clock) last — for `builder.build()` and a Processor API `Topology` alike. Bundled
+  configs `STRING_CONFIG` and `DEFAULT_CONFIG` (ByteArray serdes).
 - **Pipe:** `pipeInput(k, v)` / `(k, v, timestamp)` / `(k, v, timestamp, headers)` / value-only / `Instant`
   overloads; bulk `pipeKeyValueList` / `pipeValueList` / `pipeRecordList`.
 - **Read:** `readRecord()` / `readKeyValue()` / `readValue()` / `readKeyValuesToList()` /
@@ -98,9 +97,22 @@ close).
   off, exactly as the engine does. Piping `(k,1),(k,2),(k,3)` into `count()` emits `1,2,3`, never a deduped
   `(k,3)` — even with `test.driver.commit-per-pipe=false`. `pipeInput` commits per pipe (stores, changelogs).
   One emission per key per commit = `suppress(Suppressed.untilBarrier())` or `emit.mode: on-barrier`.
-- **Per-pipe stream-time advance** (KSC-71) — `pipeInput` advances stream-time to the record's event-time,
-  so stream-stream unmatched results, `OnWindowClose`, and `suppress(untilWindowCloses)` flush on a
-  later-timestamped pipe, **without** an explicit `advanceWatermark`.
+- **Per-pipe watermark advance** (KSC-71, A2.54) — `pipeInput` advances the watermark to the engine's: the
+  **minimum** over the newest timestamps of the topics piped so far (each counts from its first record; an
+  intermediate, global-table or read-only store topic too), no out-of-orderness bound. So stream-stream unmatched
+  results, `OnWindowClose` and `suppress(untilWindowCloses)` flush once **every** piped input passes the close,
+  **without** an explicit `advanceWatermark` — and a pipe to a topic that never reaches the window closes nothing.
+  Kafka Streams' driver keeps one stream time per task: a ported test that pipes one input far ahead to close
+  another's window pipes the lagging input past the close too, or calls `advanceWatermark`. A quiet input leaves the
+  minimum once `advanceWallClockTime` passes its idleness timeout (`withIdleness`, else `watermarkIdlenessTimeout`,
+  5 min; 0 never idles) — but the watermark rises only while another input is still active. Pipes do not move the wall
+  clock, so a long advance usually idles every input, and with every input idle the watermark holds (as in a running
+  app): pipe the active input again after the advance, or call `advanceWatermark`. A topic the topology writes and reads
+  back (`.to("T")` + `stream("T")`) is an input too — windows chained through it close once `T` passes them or idles.
+- **`suppress(untilTimeLimit)`** (KSC-119) releases as in the engine: a key's own update at or past its limit (or one
+  the watermark already made due) releases it at once; every other key once the watermark passes its limit, in both
+  commit-per-pipe modes. A pipe to a topic that never reaches the suppress releases nothing while the table's own input
+  lags — pipe that input or call `advanceWatermark`.
 - **Opt-out:** `test.driver.commit-per-pipe=false` (test-harness only) reverts to legacy manual control
   (you drive `commitBarrier()` / `advanceWatermark()` yourself).
 - **Headers-aware stores:** a write through the plain accessors (`put`, `compute`, `merge`) stores empty headers,
@@ -128,10 +140,11 @@ close).
 
 The TTD is a **fidelity approximation**, not the engine:
 
-- **Watermark model differs.** TTD stream-time = `max(observed event-time)` with **no lag**. Production
-  keeps `BoundedOutOfOrderness(10s)` lag + a `min`-across-partitions global watermark. **A window-close /
-  join test that passes in the TTD emits *later* in production** under default config. To make production
-  match, use `forMonotonousTimestamps()` / `maxOutOfOrderness=0` and mind per-partition idleness.
+- **Watermark model: the bound differs.** The TTD's watermark is the engine's `min` over its inputs (one partition
+  per topic, the same idleness rule) with **no lag**; production also subtracts `BoundedOutOfOrderness(10s)` per
+  partition and emits at a commit barrier. **A window-close / join test that passes in the TTD emits *later* in
+  production** under default config. To make production match, use `forMonotonousTimestamps()` /
+  `maxOutOfOrderness=0`.
 - **Chained windows close later in production.** A window fed by another window's finals across a re-key runs
   ~2 commit intervals behind per step on a broker; the TTD (one sub-topology) has no such lag. A graceful shutdown
   emits every window the watermark has closed, in every step; one still open is emitted after the next start.
@@ -186,11 +199,14 @@ The TTD is a **fidelity approximation**, not the engine:
   is missing (`MissingOutputTopicException`, KSC-148); the `TopologyTestDriver` never starts, so a driver test
   passes against a topic name the broker does not have. A broker test that starts the app must create them.
 - **The driver inherits the builder's topology-build settings.** Every construction path given no config —
-  `TopologyTestDriver.fromBuilder(builder)`, `fromTopology(topology)`, the KS-shaped `TopologyTestDriver(topology)`
-  and `(topology, Instant)`, and the `Properties` constructors for a setting the `Properties` do not name — picks up
+  `TopologyTestDriver(topology)` and `(topology, Instant)`, and the `Properties` constructors for a setting the `Properties` do not name — picks up
   `subTopologySplit` / `processorApiKeyAffinity` from the `StreamsBuilder(TopologyConfig(cfg))` the topology was built
   with, so the driver compiles the shape production runs. Pass a config (or name the setting) and that wins. These are the **built** settings: an earlier driver or
   application compiled under another config does not change what a later config-less driver compiles.
+- **Build-time settings WARN on a mismatch.** `dsl.store.format`, the store type and `stoatflow.fk-join.*` are
+  decided when the DSL is built (`StreamsBuilder(TopologyConfig(config))`); a driver config that sets one to another
+  value than the topology was built with logs one WARN per setting and runs the topology as built. Build the
+  test's builder from the same config the driver gets.
 - **Several drivers may share one builder or `Topology`** — a shared fixture, two drivers compared in one
   test, a driver over a running application's builder: each builds its own processors and state stores, as
   in Kafka Streams. Two things stay shared because the topology holds them as user objects: a scheduled
@@ -199,8 +215,11 @@ The TTD is a **fidelity approximation**, not the engine:
 
 ## Config-driven tests (StoatFlowTestDriver)
 
-`StoatFlowTestDriver.fromConfig(topologyBuilder = { builder, config -> … }[, configOverrides = { … }])` (from
-`:stoatflow-test-runtime`) loads what
+`StoatFlowTestDriver.builder()` (from `:stoatflow-test-runtime`) is the test-time `StoatFlowRuntime.builder()`:
+`.configuration(configuration)` (else the standard sources), the topology as `.topology(builder -> …)` or
+`.topology(topology)` — resolved by the runtime's own code — `.streamsConfigOverrides { … }`,
+then `.build()` returns a `TopologyTestDriver`. `StoatFlowTestDriver.fromConfig(topologyBuilder = { builder, config -> … }[,
+configOverrides = { … }])` is its shortcut. Either loads what
 the application loads — the bundled `application.yaml` (a test resource of the same name shadows main's), the
 `STOATFLOW_CONFIG_FILES` overlays, `-D` system properties and environment variables — and returns a
 `TopologyTestDriver`, so a test exercises the real merged config, default serdes, DSL store format and store type
@@ -225,7 +244,8 @@ Bind the application's own sections from the same `Configuration` (`configuratio
 to build the topology with them. A `Configuration` without a `stoatflow` section runs the driver on the defaults,
 its variables and `-D` properties applied.
 Java overloads take a `BiConsumer`/`Consumer`. The `test.driver.*` keys belong to the `TopologyTestDriver`'s own
-config, not to `application.yaml`, environment variables or `-D`.
+config, not to `application.yaml`, environment variables or `-D`: set them in code
+(`streamsConfigOverrides { testDriverCommitPerPipe(false) }`, or `configOverrides` on `fromConfig`).
 
 A plain `TopologyTestDriver` applies `dsl.store.suppliers.class` / `default.dsl.store` from its `StreamsConfig` the
 same way: every store the topology leaves to the default takes it, then the driver keeps every store in memory (an LRU

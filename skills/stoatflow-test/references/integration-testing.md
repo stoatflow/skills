@@ -46,7 +46,8 @@ key.
 
 ## Config-driven middle ground
 
-`StoatFlowTestDriver.fromConfig(...)` (from `:stoatflow-test-runtime`) runs your **real configuration** (the
+`StoatFlowTestDriver.builder()` / `fromConfig(...)` (from `:stoatflow-test-runtime`) runs your **real configuration** and the
+application's own topology code (resolved as the runtime does), from its own sources (the
 bundled `application.yaml`, overlays, `-D` and environment variables) through the in-memory driver: closer to
 production config than a hand-built `TopologyTestDriver`, still without a broker. Use it when you want to test the
 merged config + default serdes but don't need transactional/restoration fidelity.

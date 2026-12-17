@@ -43,7 +43,7 @@ A port has **two halves**:
      -Drewrite.activeRecipes=io.stoatflow.rewrite.MigrateFromKafkaStreams
    mvn org.openrewrite.maven:rewrite-maven-plugin:run   # same flags, applies it
 
-   # Gradle — see the recipe README for rewrite.init.gradle.kts
+   # Gradle — copy rewrite.init.gradle.kts from https://stoatflow.io/docs/migration/automated-port
    ./gradlew --init-script rewrite.init.gradle.kts rewriteDryRun
    ./gradlew --init-script rewrite.init.gradle.kts rewriteRun
    ```
@@ -63,7 +63,7 @@ A port has **two halves**:
      topology's built sub-topology settings);
    - a `StreamsConfig` test: one config,
      `StreamsConfig.builder(...).ensureExplicitNaming(true).build()` with the application's serde defaults, that
-     the test's `StreamsBuilder(TopologyConfig(config))` is built from **and** `TopologyTestDriver.fromBuilder(builder,
+     the test's `StreamsBuilder(TopologyConfig(config))` is built from **and** `TopologyTestDriver(builder.build(),
      config)` gets — a config passed to the driver replaces the one the topology was built with;
    - a `StoatFlowTestDriver.fromConfig(...)` test: `stoatflow.validation.ensure-explicit-naming: true` in the test
      `application.yaml`, or `configOverrides = { ensureExplicitNaming(true) }` — left unset, it does not check either.
@@ -107,9 +107,23 @@ are public in StoatFlow: `processor.internals.NoOpProcessorWrapper` → `io.stoa
 The import swap gets you compiling except for a small set of **intentional divergences**. The ones a
 typical port always hits:
 
-- **Entry point (KSC-86):** `new KafkaStreams(topology, props)` → `StoatFlow.fromBuilder(new
-  StreamsConfig(props), builder)` — pass the **builder**, not the topology. `StoatFlow.fromBuilder` is
-  `@JvmStatic`. The recipe rewrites this when the builder is in the same method.
+- **Entry point:** `new KafkaStreams(topology, props)` → `new StoatFlow(topology, props)` — the import swap, nothing
+  else: Kafka Streams' four constructors (`Properties` or `StreamsConfig`, ± `KafkaClientSupplier`), for a DSL and a
+  Processor API topology alike. Only the three `Time` forms are not offered (KSC-86): drop the `Time`; a `MockTime`
+  test moves to the `TopologyTestDriver`. Keep the rest of `main` as it
+  is — the shutdown hook calling `close()`, `start()`, then return: the started instance keeps the JVM alive until
+  it is closed or fails, as Kafka Streams does, so add no `awaitTermination()` or latch.
+- **Moving to the runtime (optional):** `StoatFlowRuntime` takes no `Properties`. Each key moves to its YAML path in
+  `application.yaml`: `application.id` → `stoatflow.application-id`; client keys → `stoatflow.kafka.{consumer,producer,
+  admin,main-consumer,restoration-consumer}`; `default.timestamp.extractor` → `stoatflow.default-timestamp-extractor`,
+  `default.client.supplier` → `stoatflow.default-client-supplier`, `processor.wrapper.class` →
+  `stoatflow.processor-wrapper-class` (class names); `default.dsl.store` → `stoatflow.dsl.store-suppliers-class` with
+  KS's built-in class name; the serdes' own and your custom keys (`basic.auth.user.info`, `auto.register.schemas`, …)
+  → `stoatflow.app-configs`. A key StoatFlow ignores (`num.standby.replicas`, `client.id`, …) is dropped; left in the
+  YAML's `stoatflow` section or a `STOATFLOW_…` variable it WARNs with the reason. Hand the finished topology over
+  unchanged, `StoatFlowRuntime.builder().topology(buildTopology())`; where the YAML sets a build-time setting
+  (`dsl.store-format`, the store type, `fk-join.*`), change the method to take the `StreamsBuilder` and pass
+  `.topology(builder -> defineTopology(builder))`. Serdes, handlers and other objects go in `streamsConfigOverrides { … }`.
 - **Punctuators (KSC-160):** a punctuator runs on a dedicated instance of its processor, never the one `process()`
   runs on — so it cannot see `process()`'s fields. Find and rewrite, because both compile and fail silently: a
   buffer filled in a field by `process()` and flushed by a punctuator (→ a key-value store: put in `process()`,
@@ -118,11 +132,25 @@ typical port always hits:
   after another per task) — make shared external objects thread-safe. A punctuator's store/timer work runs alone at the
   next commit barrier and pauses its sub-topology meanwhile; keep it short, do slow I/O before it.
 - **KIP-1112 decorators (KSC-161):** a `ProcessorWrapper` decorator that forwards from `process()` of an
-  `OnWindowClose` aggregation or an `untilWindowCloses` / strict `untilTimeLimit` suppress is refused at runtime and the
+  `OnWindowClose` aggregation or an `untilWindowCloses` suppress is refused at runtime and the
   app stops; KS allows it. Decorating and observing are fine.
 - **`processing.guarantee` default (KSC-84):** absent ⇒ StoatFlow runs **EXACTLY_ONCE** (KS: `at_least_once`).
   A ported app that relied on the KS default **silently changes semantics**. Set `at_least_once`
   explicitly if that's what you want.
+- **`commit.interval.ms`:** usually remove it. The key maps to `stoatflow.commit-barrier.interval-ms`, the first
+  barrier's delay (and the scheduler's retry wait when no commit has signalled it), capped at `max-interval-ms` (5 s) with a WARN, so a ported `60000` starts. After that the
+  interval is `interval-factor` (1.5) × the measured commit time between `min-interval-ms` (150 ms) and
+  `max-interval-ms` — near 150 ms unless commits are slow. To commit less often raise
+  `stoatflow.commit-barrier.min-interval-ms`, with `max-interval-ms` at least as high (while commits are fast, raising
+  `max-interval-ms` alone changes nothing). Keep both below `stoatflow.commit-barrier.timeout-ms` (60 s, also the producer's transaction
+  timeout) and `max-interval-ms` below 10 s at the default commit-stall settings, or a WARN at start. Under
+  exactly-once Kafka Streams refuses a `commit.interval.ms` above `transaction.timeout.ms`; StoatFlow WARNs about a
+  `min-interval-ms` at or above the timeout.
+- **Foreign-key join topics:** one internal topic per FK join, `<app>-<name>-subscription-store-changelog` — no
+  `-subscription-registration-topic` / `-subscription-response-topic` (the join runs in memory). A join result with a store of
+  its own keeps its own `-changelog`: one materialized with `Materialized` (in both), or one StoatFlow materializes
+  because a later operation such as `groupBy` needs its old values (`stoatflow.fk-join.result-reads`). Drop those two from
+  ACLs, pre-created topics and monitoring; name every FK join (`TableJoined.as(name)`) so the changelog keeps KS's name.
 - **Output codec and lane count (defaults, not divergences):** StoatFlow's producer compresses with **zstd** by
   default (KS sets no codec), so a ported app's output, changelogs and dead letters change codec — every Kafka
   consumer since 2.1 reads it; `stoatflow.kafka.producer.compression.type` restores the old one. Parallelism
@@ -136,12 +164,25 @@ typical port always hits:
   the in-memory repartition and `queryMetadataForKey` — as Kafka Streams serialises sinks, so a port's sink placement
   is unchanged. `queryMetadataForKey(..., partitioner)` throws on `Optional.empty()`/out-of-range and passes
   `value = null` (declare the partitioner's `V` nullable).
-- **Exception handlers (KSC-01):** `ProcessingExceptionHandler` takes a `processor.Record<*,*>`, not
-  separate key/value; production serialization errors fold into `handle(...)` (branch on
-  `(context as ProductionContext).failedOn`).
+- **Exception handlers (KSC-01, KSC-171):** KS 4.4's shape, so a Java handler needs only the import swap — `handleError`
+  → nested `Response`, the production handler's `handleSerializationError`, and the deprecated `handle(...)` forms. Not
+  there: the deserialization `handle(ProcessorContext, ...)` → override `handleError`. A Kotlin handler declares
+  nullable types (`record: Record<*, *>?`). `sourceRawKey()` / `sourceRawValue()` are filled as in KS, except for a
+  result of `suppress(untilTimeLimit | untilWindowCloses)` (`null`). `Response.fail(deadLetters)` compiles but its dead
+  letters are **not written** on a synchronous failure (offsets held, the record replays; WARN) — `resume(deadLetters)`
+  writes them.
 - **`suppress(untilTimeLimit)` (KSC-119):** KS semantics (every update buffered, released once the clock reaches the
-  first update's timestamp + `limit`) but on the **watermark**, not the task's stream time — `Duration.ZERO` emits on
-  the next watermark advance.
+  first update's timestamp + `limit`). A key's own update past its limit releases it at once, as in KS
+  (`Duration.ZERO` emits every update at once); a key with no further update leaves when the **watermark** passes its
+  limit — later than KS by the out-of-orderness bound, earlier only behind an idle input, a filter or a re-key. The
+  `TopologyTestDriver` follows the same rule on its own watermark: a pipe to a topic that never reaches the suppress
+  releases nothing while the table's own input lags — pipe that input or call `advanceWatermark`.
+- **`TopologyTestDriver` event time (KSC-71, A2.54):** a pipe advances the driver's watermark to the **minimum** over
+  the newest timestamps of the topics piped so far (the engine's watermark, without its bound), where KS's driver keeps
+  one stream time per task. A ported test that pipes one input — or one side of a join — far ahead to close another's
+  window pipes the lagging input past the close too, or calls `driver.advanceWatermark(ts)`. Moving the wall clock
+  past that input's idleness timeout (`advanceWallClockTime`) releases it only with a pipe to the active input after
+  it: with every input idle the watermark holds.
 - **Negative timestamps (KSC-138):** KS's default `FailOnInvalidTimestamp` stops the app on a negative record
   timestamp; StoatFlow sets no default extractor and treats every time but `Long.MIN_VALUE` as valid (a raw `-1`, no
   timestamp, is skipped and counted). To keep KS's refusal, set `default.timestamp.extractor` to
@@ -172,7 +213,8 @@ types, `Named`, IQ metadata — all source-compatible. Details + the exceptions 
 ## Hard rules (from the primer)
 
 - **NEVER** leave an `org.apache.kafka.streams.*` import — always `io.stoatflow.core.*`.
-- **NEVER** add a `kafka-streams` dependency — swap it for `io.stoatflow:stoatflow-core`.
+- **NEVER** add a `kafka-streams` dependency — swap it for `io.stoatflow:stoatflow-core`, and remove it once the port
+  compiles: it brings `rocksdbjni` 10.x, and an app with a RocksDB store refuses to start on RocksDB older than 11.8.0.
 - After porting, **assume EXACTLY_ONCE** unless the config sets `at_least_once`.
 - The **migration tool is a separate CLI** (`io.stoatflow:stoatflow-migration-tool`) — teach only its
   four documented commands and config; never invent tool flags. See `references/data-migration.md`.

@@ -128,25 +128,38 @@ spec:
   the application its own ConfigMap so a real typo stands out.
 - **`/config`** shows StoatFlow's sections and the application's own sections bound through the runtime's
   configuration, with `Secret` fields, `${secret:…}` values (under any key) and keys whose name contains `password`,
-  `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` masked (the whole value
+  `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` in any spelling, or that
+  is one of Kafka's secret settings behind any prefix (`schema.registry.ssl.keystore.key`), masked (the whole value
   under such a key, a list or map included), and a URL's `user:password@` stripped.
 
 ### Licence registry topics
 
-The licence registry is the compacted topic `__stoatflow_licence` (heartbeat every 30 s; `__stoatflow_licence_history`,
-`compact,delete` with 400-day retention, is created too) in the application's own Kafka cluster; it is how the licence
+The licence registry is two topics in the application's own Kafka cluster: `__stoatflow_licence` (compacted: applied
+licences, the services seen, the trial ledger; read in full at start) and `__stoatflow_licence_instances` (every
+instance's 30 s heartbeat, `delete` with a 1-day retention; a start reads only its last 10 minutes, by the brokers'
+clock). `__stoatflow_licence_history` (`compact,delete`, 400-day retention) is created too. It is how the licence
 counts services.
 
-- **ACLs** on both topics: DESCRIBE, READ, WRITE; CREATE for auto-creation; DESCRIBE_CONFIGS for the start's
-  timestamp-type check (without it the type is read from the topic's records; an empty topic uses the `CreateTime`
-  fallback until one shows it). The clients authenticate like the app's own: producer `producer.*`, admin `admin.*`,
-  consumer `restore.consumer.*` (each falling back to `consumer.*`).
-- **Locked-down cluster:** pre-create both topics with the settings printed in the start's error (and on the website's
-  licence page, section "the licence registry topics"), including `message.timestamp.type=LogAppendTime` on the
-  registry; on `CreateTime` the registry uses host clocks, a start that finds other instances' records waits 90 s
-  before counting and `stoatflow.licence.registry.broker.clock` reads 0.
+- **ACLs** on all three topics: DESCRIBE, READ, WRITE; CREATE for auto-creation; DESCRIBE_CONFIGS on the instances
+  topic for the start's timestamp-type check (without it that topic is read whole — its day of heartbeats — with a
+  WARN, and the type is read from its records; an empty topic uses the `CreateTime` fallback until one shows it). The
+  clients authenticate like the app's own: producer `producer.*`, admin `admin.*`, consumer `restore.consumer.*` (each
+  falling back to `consumer.*`).
+- **Locked-down cluster:** pre-create the topics with the settings printed in the start's error (and on the website's
+  licence page, section "the licence registry topics"). Registry: 1 partition, `cleanup.policy=compact`,
+  `retention.ms=-1`, nothing else. Instances: 1 partition, `cleanup.policy=delete`, `retention.ms=86400000`,
+  `message.timestamp.type=LogAppendTime`, plus `segment.ms=14400000` as tuning (it bounds the disk to a day plus one
+  segment; where the cluster refuses it, the nearest value it allows, or leave it out). On `CreateTime` the instances
+  topic is read whole, host clocks judge liveness, a start that finds other instances' records waits 90 s before
+  counting and `stoatflow.licence.registry.broker.clock` reads 0.
+- **Managed clusters** (Confluent Cloud included): the registry topic asks for no tuning, and the instances topic's
+  4 h `segment.ms` is within Confluent Cloud's limits; a cluster that refuses it gets the topic without it and one WARN
+  (more disk, the same read). A topic in another shape WARNs at every start, never a change: a registry topic that is
+  not compacted needs `cleanup.policy=compact` (the WARN prints the command); an instances topic that is compacted or
+  keeps records for ever keeps every heartbeat.
 - **Per-tenant registry on a shared cluster:** `stoatflow.licence.registry.topic` (env
-  `STOATFLOW_LICENCE_REGISTRY_TOPIC`); the history topic follows as `<topic>_history`.
+  `STOATFLOW_LICENCE_REGISTRY_TOPIC`); the instances and history topics follow as `<topic>_instances` and
+  `<topic>_history`.
 - **Cap:** a start that would exceed the environment class's licensed count (times 1 + burst) throws
   `LicenceValidationException` `SERVICE_LIMIT`; the pods crash-loop, the running fleet is unaffected. A service
   registered — an instance running, or last seen within 7 days — always restarts, even while its class is over the cap.
@@ -168,7 +181,7 @@ Key config (defaults):
 |---|---|---|
 | `stoatflow.ha.mode` | `off` | `off` (single instance) or `active-standby` |
 | `stoatflow.ha.pod-id` | `POD_NAME`→`HOSTNAME`→hostname | stable per-pod identity |
-| `stoatflow.ha.coordination-topic` | `__stoatflow_<applicationId>_ha` | single-partition compacted coordination topic; 1 partition is the required shape, and a pre-existing topic with a different count is **warned about at startup, not rejected** (reads and writes are both pinned to partition 0, so extra partitions are unused) |
+| `stoatflow.ha.coordination-topic` | `__stoatflow_<applicationId>_ha` | single-partition coordination topic (`cleanup.policy=delete`, 15-minute retention, `LogAppendTime`); 1 partition is the required shape, and a pre-existing topic with a different count is **warned about at startup, not rejected** (reads and writes are both pinned to partition 0, so extra partitions are unused) |
 | `stoatflow.ha.acceptable-recovery-lag` | `50000` | **total** committed-changelog lag (all partitions summed) at/below which a standby is `READY_STANDBY` + promotion-eligible |
 | `stoatflow.ha.desired-standbys` | `1` | warm spares the readiness redundancy-floor protects |
 | `stoatflow.ha.max-standbys` | `3` | hard ceiling (total instances ≤ max-standbys + 1) |
@@ -181,7 +194,39 @@ counterparts, taking their `security.*`/`ssl.*`/`sasl.*` keys and `client.dns.lo
 `stoatflow.kafka.restoration-consumer`. One principal: set the credentials once under
 `consumer`. A principal per client: the producer's needs `Write` on the topic, the consumer's `Read`, the
 admin's `Describe` (+ `Create` when relying on auto-creation, + `DescribeConfigs` for the startup
-compaction check, skipped without it). A failed topic creation's error lists these permissions.
+shape and timestamp-type check — without it every read of the topic reads all of it, with one WARN). A failed topic creation's error lists these permissions.
+
+**The coordination topic is read by time, never whole.** Shape: 1 partition, `cleanup.policy=delete`,
+`retention.ms=900000` (or longer), `message.timestamp.type=LogAppendTime` — all required — plus `segment.ms=14400000`
+as tuning (left out with a WARN where the cluster refuses it; it bounds the disk to the retention plus one segment).
+Every pod reads the last 13 minutes at start, then only what is new, so any cluster that accepts a delete-policy topic
+runs hot standby — **Confluent Cloud included**. The election judges each promotion-token claim on the minutes before
+it, so every pod agrees on every claim; the holder republishes the token with every heartbeat, so a pod that starts
+long after the last election still learns the holder. A topic in another shape (compacted, say) WARNs at every start;
+fix: delete it and let StoatFlow re-create it. **A `CreateTime` topic refuses the start** — the reads and the ALO lease
+would follow the producers' clocks — with an error naming the topic, so the pod crashloops until it is fixed:
+`kafka-configs --bootstrap-server <brokers> --alter --entity-type topics --entity-name <topic> --add-config message.timestamp.type=LogAppendTime`,
+or delete the topic. A type that cannot be read (no `DescribeConfigs`) starts, reads the whole topic and WARNs. A
+window read that times out at start (brokers unreachable), or gets through only part of the window in time, is read
+again every second, with a WARN, until it completes or the pod is closed; the pod takes no role meanwhile. A running
+pod that falls out of the topic's range reads its window again the same way.
+
+**When the active cannot reach the coordination topic** — the holder's token **lease**: no republish acknowledged for
+2.5 min → it stops (`ERROR`, as a superseded holder does; Kubernetes restarts it as a standby) and a standby takes
+over. Under **EOS** that is the only effect: an outage up to 2.5 min is ridden out, and the producer fence stops the
+old active's commits if a standby promotes. Under **ALO** the token is the only fence, so an active with no republish
+acknowledged for `staleness-threshold-ms` — or no completed read of the token for a heartbeat plus the settle window
+(the active reads it on a thread of its own every 200 ms, or four times per heartbeat plus settle window when that is
+shorter, so it holds only once no read it began within the last heartbeat plus settle window has completed — reads
+that fail or stall; a busy pod does not pause) — **holds its dispatch**: no record, timer, punctuator or scheduled source, no new commit (one in flight completes);
+state stays `RUNNING`, readiness unchanged; `/ha/status` `dispatchHeld: true` + `dispatchHeldSinceMs`, gauge
+`stoatflow_ha_dispatch_held` = 1, counter `stoatflow_ha_dispatch_held_time_total`, one WARN at the start, one INFO at
+the end. It resumes on an acknowledged republish plus a newer read showing it still holds the token; a standby's
+promotion or the 2.5 min lease makes it stop instead. An HA self-termination, or a `close()` during the hold (one
+that starts during the shutdown included), stops without a final commit (the next active reprocesses at most the open
+epoch). Alert: `stoatflow_ha_dispatch_held`
+staying 1 for more than a few seconds. A topic deleted and re-created under a running cluster stops the active the
+same way; standbys re-read the new topic from its start.
 
 Deployment: same `StatefulSet` + `RollingUpdate`, but `replicas: 2`; wire `POD_NAME` from the downward API
 → `stoatflow.ha.pod-id`; a headless `Service`. Readiness gate: the active is Ready while processing; a
@@ -190,7 +235,8 @@ standby is Ready only once caught up; a still-catching-up standby keeps liveness
 `/ha/*` commands (write endpoints return `202` + a `commandOffset` idempotency token):
 
 - `GET /ha/status` — role, total lag, `tailFreshnessMs`/`tailCaughtUp`, caught-up-standby count,
-  promotion-token epoch/holder, peers.
+  promotion token (`tokenGeneration`: +1 per election; `tokenClaimOffset`; `tokenHolder`), `dispatchHeld` /
+  `dispatchHeldSinceMs` (an ALO active holding its dispatch), peers.
 - `POST /ha/switch` — active drains, peer promotes. `409` unless a caught-up (`READY_STANDBY`) peer exists;
   override `?force=true`.
 - `POST /ha/promote?pod=<id>` / `POST /ha/demote?pod=<id>` — target a specific pod (same `409`/`?force`).

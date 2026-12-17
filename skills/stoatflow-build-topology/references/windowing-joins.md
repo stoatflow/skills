@@ -86,9 +86,12 @@ records released together leave in (buffer time, key) order **per key and per la
 no fixed order relative to each other (each key is emitted by its own lane; KS orders them within a task), and a buffer
 only the punctuation lane writes leaves wholly in that order; `untilWindowCloses` drops a `null` final result (KS).
 **`untilTimeLimit` (KS semantics):** every update is buffered — the first too — and a key leaves `duration` after its
-**first** buffered update with its latest value, once the watermark reaches that update's timestamp + `duration`; it is
-measured on the **watermark**, not KS's task stream time (KSC-119: `Duration.ZERO` emits on the next watermark
-advance). A join or `groupBy` reads an `untilWindowCloses` / `untilTimeLimit` table through its value getter — a
+**first** buffered update with its latest value, once event time reaches that update's timestamp + `duration`. A key's
+own update past that point releases it at once, with the update, as in KS (`Duration.ZERO` emits every update at
+once), and so does an update the watermark already made due; a key with no further update leaves when the
+**watermark** passes it — later than KS's stream time by the out-of-orderness bound, earlier only behind an idle
+input, a filter or a re-key (KSC-119). The `TopologyTestDriver` follows the same rule on its own watermark (the minimum
+over the topics piped, no bound), and `advanceWatermark` releases what is due too. A join or `groupBy` reads an `untilWindowCloses` / `untilTimeLimit` table through its value getter — a
 buffered key reads its value from before it was buffered — and gets that value as the old value of each emission
 (KSC-127: KS uses the latest update's); its `queryableStoreName()` is `null`. An `untilBarrier()` table keeps its
 source's store and reads the source's current value. The buffer's changelog **follows the global `stoatflow.changelog.num-partitions` by default**, like
@@ -271,4 +274,7 @@ val matched = orders.join(
 ```
 
 **StoatFlow note:** join sides do **not** need to be co-partitioned (no shared partition count) — FK
-re-keying happens in-memory between lanes, not via a repartition topic.
+re-keying happens in-memory between lanes, not via a repartition topic. An FK join creates one internal topic,
+`<app>-<name>-subscription-store-changelog` (Kafka Streams: also `-subscription-registration-topic` and
+`-subscription-response-topic`), plus, in both, a `-changelog` for a result materialized with `Materialized`; name
+it with `TableJoined.as(name)` so that name is stable.

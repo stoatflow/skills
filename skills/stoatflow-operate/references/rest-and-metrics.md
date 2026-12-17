@@ -7,9 +7,9 @@ Read endpoints are `GET` (wrong method → 405; pre-startup → 503). **Expose o
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/health/live` | GET | Liveness — process healthy enough to stay alive? (200 UP / 503 DOWN). Flips DOWN if the commit pipeline freezes past `stoatflow.commit-stall.threshold-ms` (45 s). The licence never fails liveness. |
-| `/health/ready` | GET | Readiness — ready to process? 503 throughout restoration. Licence `VALID`, `UNVERIFIED` (registry unavailable, count unchecked) and `EXPIRED` are UP (an expired licence never stops a running instance); no licence (`NO_KEY`) → 503. |
+| `/health/ready` | GET | Readiness — ready to process? 503 throughout restoration. Licence `VALID`, `UNVERIFIED` (registry unavailable, count unchecked) and `EXPIRED` are UP (an expired licence never stops a running instance); no licence (`NO_KEY`) → 503. `kafka-broker` and, with `schema-registry-url` set, `schema-registry` are readiness-only. The registry check sends what the default serdes send — `GET /subjects?limit=1`; a comma-separated list fails over on a connection failure, a timeout or 408/429/500/502/503/504; a `user:password@` login is sent as Basic auth, undecoded; from `stoatflow.app-configs`, a `USER_INFO` login (`basic.auth.user.info`), a `STATIC_TOKEN` bearer (`bearer.auth.token`, with `target-sr-cluster` / `Confluent-Identity-Pool-Id`), `request.header.*` headers, and TLS from `schema.registry.ssl.*`, loaded as the serdes load it (JKS, PKCS12 or PEM, files, `file://` / `https://` URLs or inline; an empty location or a blank password is none; hostname checked only when `schema.registry.ssl.endpoint.identification.algorithm` names one — advise `https`), and the serdes' proxy (`proxy.host` / `proxy.port`) — so `schemaRegistry` is `reachable`, `unauthorized` (401/403, the serdes are refused too), `unhealthy`, `unreachable` (also a setting it cannot use — TLS stores that do not load, a `proxy.port` that is not a port, a bearer value no header can carry — with an `error` naming the setting, never a password, token or login; a store URL that cannot be read shown by its scheme and host only, a store file by its path) or `invalid-url`, with `attempts` per URL when a list was tried. A source it cannot reproduce (`SASL_INHERIT`, `OAUTHBEARER`, custom) is probed without a login: 401/403 then counts as `reachable`, with `login: not-checked: <key>=<value>`. `runtime.health.schema-registry.enabled: false` turns it off. |
 | `/info` | GET | App id, effective lane count (`app.lanes`) and record-lane thread type (`app.laneThreadType`; under DIRECT dispatch, `topology.dispatchMode`, no record lanes run), JVM/Kafka info, uptime, state, registered endpoints. |
-| `/config` | GET | Merged effective config (YAML; JSON via `Accept`): StoatFlow's sections, then every application section bound through the runtime's configuration (`payments-db`, …). Masked: `Secret` fields; values from `${secret:…}` or another sensitive resolver under any key (StoatFlow's sections too, for a runtime started with `fromConfig`); and keys whose name contains `password`, `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` in any spelling (`oauth-issuer`, `tokenizer` too) — the whole value under such a key (a list or map included) or section; a URL's `user:password@` is stripped; the licence key never shows. `stoatflow.kafka.consumer-resolved` / `producer-resolved` show what the clients get after every layer — with the heap plan on, `fetch.max.bytes`, `max.partition.fetch.bytes`, `buffer.memory` and `batch.size` are the plan's (an explicit value stays). |
+| `/config` | GET | Merged effective config (YAML; JSON via `Accept`): StoatFlow's sections, then every application section bound through the runtime's configuration (`payments-db`, …). Masked: `Secret` fields; values from `${secret:…}` or another sensitive resolver under any key (StoatFlow's sections too, for a runtime started with `fromConfig`); and keys whose name contains `password`, `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key` in any spelling (`private.key`, `oauth-issuer`, `tokenizer` too), and Kafka's secret settings (`sasl.jaas.config`, `ssl.keystore.key`, …) behind any prefix (`schema.registry.ssl.keystore.key`) — the whole value under such a key (a list or map included) or section; a URL's `user:password@` is stripped; the licence key never shows. `stoatflow.kafka.consumer-resolved` / `producer-resolved` show what the clients get after every layer, the overrides set in code included (read from the running configuration; a poll creates no handler or store type; an object set in code shown as text — a class by its name; a value marked sensitive in code with `StreamsConfig.Builder.addSensitiveValues` masked under any key) — with the heap plan on, `fetch.max.bytes`, `max.partition.fetch.bytes`, `buffer.memory` and `batch.size` are the plan's (an explicit value stays). |
 | `/topology` `/topology/ks` `/topology/compiled` | GET | Native view · Kafka-Streams-compatible `describe()` view · compiled internal view. `/topology/ks` (JSON with `Accept: application/json`) is the pull equivalent of KS 4.4's KIP-1331 topology-description push — StoatFlow is a classic consumer group, so `describeStreamsGroups` never lists it (KSC-113). |
 | `/state` | GET | Lifecycle state + transition history. |
 | `/consumer` | GET | Consumer-group metadata, subscription, last commit time, per-partition buffer + pause state (`paused` for any reason: full buffer, the application pause, start-up restoration; watermark alignment never pauses). |
@@ -75,14 +75,17 @@ dropped because their topic is gone (`topic_deleted` = a deleted pattern topic, 
 restart; `ha_source_shrink` = the HA detector's confirmed shrink);
 `stoatflow.source.pattern.matched.topics{source}` — topics a pattern source
 currently matches, `0` = matches nothing yet), client state (`stoatflow.client.state` — ordinal, `== 4` = RUNNING =
-healthy-and-processing), HA (`stoatflow.ha.*`, only when on), and licence
+healthy-and-processing), HA (`stoatflow.ha.*`, only when on — incl. `stoatflow.ha.token.generation`, +1 per
+election, and `stoatflow.ha.dispatch.held` / `stoatflow.ha.dispatch.held.time.total`, an at-least-once active holding
+its dispatch because it cannot confirm it still holds the promotion token), and licence
 (`stoatflow.licence.valid{tier}`, `stoatflow.licence.days.remaining`, `stoatflow.licence.grace.remaining.seconds`,
 per class `stoatflow.licence.services.{registered,licensed,cap,starting,standbys.running,standbys.counted}`
 `{environment_class}`, `stoatflow.licence.registry.{available,broker.clock}`, `stoatflow.licence.history.available` — see below). JVM/Kafka-client metrics via `bind-jvm-metrics` (default true).
 
 **Licence: expiry and renewal.** The licence is a signed `sfl1.…` string verified offline at `start()`; verification
 needs no network. Only usage reporting (below) sends anything.
-- **Counting.** Each instance heartbeats (30 s) into the compacted topic `__stoatflow_licence`. Per environment
+- **Counting.** Each instance heartbeats (30 s) into `__stoatflow_licence_instances` (kept 1 day; a start reads its
+  last 10 minutes), beside the compacted registry topic `__stoatflow_licence` (licences, services seen). Per environment
   class a *(service, environment)* pair with at least one live instance counts once (up to two live application ids
   of one service count once, a third counts 2), plus HA standbys per the licence's standby term. Liveness follows the
   brokers' clock: no heartbeat for 90 s and the instance stops counting; a graceful stop leaves at once; another
@@ -91,8 +94,8 @@ needs no network. Only usage reporting (below) sends anything.
   never stopped by the count (overage logs a WARN hourly and shows on `/licence`). Classes the licence does not list
   are free.
 - **Registry unavailable:** paid licences run `UNVERIFIED` (licence verified, expiry enforced, count unchecked,
-  background retry); trials refuse to start. With `message.timestamp.type=CreateTime` on the registry topic, host
-  clocks are used, each start waits 90 s, and an hourly WARN is logged.
+  background retry); trials refuse to start. With `message.timestamp.type=CreateTime` on the instances topic, host
+  clocks are used, the start reads the topic's whole day, waits 90 s, and an hourly WARN is logged.
 - **Gauges.** `stoatflow.licence.valid{tier}` is 1 while the status is `VALID` or `UNVERIFIED`; `stoatflow.licence.days.remaining`
   counts down to expiry; `stoatflow.licence.grace.remaining.seconds` counts the seconds to the end of a paid
   licence's 30-day restart grace (expiry + 30 days) through the whole term, not only after expiry (Prometheus:
@@ -204,7 +207,7 @@ report (`GET /memory`) as meters:
   Each replay costs a full engine restart and briefly makes the pod unready. Bounded by
   `stoatflow.commit-barrier.max-poison-replays` (default 10) within `poison-replay-window-ms` (default
   60000) — but that budget is **in-memory**, so exhausting it ends the process, Kubernetes restarts the
-  pod, and the budget returns clean. `CONTINUE` is bounded **per process**, never end to end; a poison
+  pod, and the budget returns clean. `RESUME` is bounded **per process**, never end to end; a poison
   derived from accumulated state does not converge and will crash-loop the pod.
 - `stoatflow.dlq.poison.quarantined.total` — source records the replay is skipping. A quarantined record
   loses **all** of its outputs, across every sink it fans out to: bounded loss, not zero.
@@ -348,8 +351,8 @@ report (`GET /memory`) as meters:
   that scans and rewrites a large store pauses for the whole scan. `phase = waiting_for_p` → the punctuation lane is
   slow on its own work (a window-close pass over many windows), not the punctuator. A pause past
   `stoatflow.commit-stall.threshold-ms` (45 s) stops the app like any commit stall; a punctuator that holds a lock
-  `process()` also takes across its first store access produces exactly that — a lane blocked in `process()` never
-  parks. Frequent short pauses with `EXCLUSIVE_WORK` dominating `barrier.trigger.total` mean a punctuator touching state
+  `process()` also takes across its first store access — a write to a global or read-only store included — produces
+  exactly that: a lane blocked in `process()` never parks. Frequent short pauses with `EXCLUSIVE_WORK` dominating `barrier.trigger.total` mean a punctuator touching state
   far more often than barriers occur: it raises the commit rate.
 - `stoatflow.watermark.lag.ms` (`info`) — `now − global watermark`, sampled every second **whether or not
   the watermark advanced** (until 2026-09-03 it was written only on an advance, so it froze at a healthy
@@ -411,8 +414,15 @@ report (`GET /memory`) as meters:
   buffered into the epoch's transaction, so a broker-side failure shows up as a failed commit rather
   than as a gap here. The topic's own shrink lags further still — the broker frees space on its
   compaction cadence, which StoatFlow now sizes on creation (`segment.ms` and `max.compaction.lag.ms`
-  set to the sweep period, `min.cleanable.dirty.ratio` 0.1); changelogs created before that shipped keep
-  Kafka's defaults, where a 7-day `segment.ms` leaves a tombstone unable to free anything for a week.
+  set to the sweep period, `min.cleanable.dirty.ratio` 0.1); on a cluster that refuses that tuning
+  (Confluent Cloud outside dedicated clusters) the changelog is created without the keys the cluster names, and only
+  those — `segment.ms` back to a plain changelog's one day first; one WARN names the topic, what it lacks and the
+  cluster's reasons — and
+  the topic shrinks on the cluster's own compaction
+  schedule; a key you set yourself is never left out. A changelog topic that already exists keeps its own
+  settings unless `stoatflow.changelog.reconcile-topic-configs` is on, which sets these keys only where the topic has no
+  value of its own (or StoatFlow's one-day `segment.ms`); a 7-day `segment.ms` (Kafka's default) leaves a
+  tombstone unable to free anything for a week.
 - `stoatflow.store.versioned.sweep.failures.total` (untagged, `info`) — reclamation ticks that failed.
   The tick catches everything by design, because a sweep failure has no business unwinding into the
   commit protocol; the consequence is that a persistently-broken sweep is otherwise invisible outside the
@@ -439,6 +449,9 @@ report (`GET /memory`) as meters:
   `stoatflow_licence_registry_available == 0` (Warning, status `UNVERIFIED`);
   `stoatflow_licence_registry_broker_clock == 0` (Warning, registry on host clocks);
   `stoatflow_licence_history_available == 0` (Warning, a gap in the usage history).
+- `min_over_time(stoatflow_ha_dispatch_held[30s]) == 1` (Critical, hot standby under at-least-once) — the active
+  cannot reach the coordination topic and processes nothing; it resumes when the topic answers, or stops after
+  2.5 min and a standby takes over.
 - `max(stoatflow_consumer_lag_records) > 100000` — high lag.
 - exclusive-work pauses: `max by (sub_topology, phase) (stoatflow_subtopology_exclusive_work_seconds_max) > 5` (Warning) — one sub-topology's punctuator work or slow punctuation lane stopping the whole application's input (above).
 - watermark stall / backpressure / HA standby lag / redundancy below desired. A record stamped far in the future at a

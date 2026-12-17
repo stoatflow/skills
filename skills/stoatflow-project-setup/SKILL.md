@@ -17,20 +17,25 @@ Group `io.stoatflow`. The published modules:
 
 - `io.stoatflow:stoatflow-runtime` — batteries-included runtime (HTTP, metrics, health); transitively
   pulls `-core` and `-config`. The usual single main dependency.
-- `io.stoatflow:stoatflow-core` — DSL + engine only.
+- `io.stoatflow:stoatflow-core` — DSL + engine only; started with Kafka Streams' constructor,
+  `new StoatFlow(topology, props)`.
 - `io.stoatflow:stoatflow-config` — the configuration layer (YAML, environment variables, `-D`, `${secret:…}`, and
   binding the application's own sections to data classes / records; package `io.stoatflow.config`). BOM-managed and
   brought in by `stoatflow-runtime`: declare it only to use it without the runtime.
 - `io.stoatflow:stoatflow-test-utils` (test scope) — broker-free `TopologyTestDriver` (pairs with `-core`).
 - `io.stoatflow:stoatflow-test-runtime` (test scope) — `StoatFlowTestDriver`: a `TopologyTestDriver` over the
-  application's configuration (`application.yaml`, overlays, `-D`, variables; pairs with `-runtime`).
+  application's configuration (`application.yaml`, overlays, `-D`, variables) and topology code, resolved as the
+  runtime resolves them (`StoatFlowTestDriver.builder()`; pairs with `-runtime`).
 
 `mavenCentral()` stays in your repository list — but only to resolve ordinary third-party deps
 (kafka-clients, rocksdbjni). The one Apache Kafka type you touch directly is
 `org.apache.kafka.common.serialization.Serdes` (transitive). There is **no** `kafka-streams` dependency.
 
 Let the BOM manage `org.rocksdb:rocksdbjni` (11.8.1) — don't pin it yourself: an app with a RocksDB store refuses to
-start on RocksDB older than 11.8.0, and with Maven a nearer `rocksdbjni` declaration wins over the BOM.
+start on RocksDB older than 11.8.0. The BOM manages a transitive `rocksdbjni` too. Under Maven a version the app's own
+build declares or manages, or a BOM imported ahead of StoatFlow's, wins over it; under Gradle the highest version wins
+unless one is strict or forced. The usual
+cause after a port is a `kafka-streams` dependency left in the build: it brings `rocksdbjni` 10.x — remove it.
 On Linux the native library needs glibc 2.17 and libstdc++ from GCC 6 or later — every current distribution and the
 images the plugin builds meet it; a CentOS / RHEL 7 base image does not.
 

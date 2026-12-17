@@ -46,7 +46,8 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
   whose bytes differ between the inputs.
 
 - Defaults in code: `streamsConfigOverrides { defaultKeySerde(...); defaultValueSerde(...) }`; or YAML
-  `stoatflow.default-key-serde` / `default-value-serde` (FQ class name, no-arg ctor only). Code wins.
+  `stoatflow.default-key-serde` / `default-value-serde` (FQ class name, no-arg ctor only). Code wins. Their
+  `configure(...)` properties go under `stoatflow.app-configs` (below).
 - Built-ins: `Serdes.String()/Long()/Integer()/Short()/Float()/Double()/ByteArray()/ByteBuffer()/Bytes()/UUID()/Void()`.
 - Custom: implement `Serde<T>`, or `Serdes.serdeFrom(serializer, deserializer)`. A (de)serializer
   *instance* passed to the Processor API (`addSource`/`addSink`) is called concurrently by the dispatcher, parallel
@@ -68,7 +69,7 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
   what it writes is stored with the timer and decodes the key at fire, never the timer's own (arming-record) headers;
   a key serde whose bytes depend on header contents cannot (its timers would pick another lane: lane guard). A timer
   key that cannot be decoded at fire (key serde changed between deployments) goes to the processing handler with the
-  raw key bytes — CONTINUE + DLQ drops it, FAIL stops and re-fires it every start: advise CONTINUE + a DLQ for a
+  raw key bytes — RESUME + DLQ drops it, FAIL stops and re-fires it every start: advise RESUME + a DLQ for a
   timer-owning processor whose key serde may change; keep StoatFlow's key serde in the input topic's schema-id mode (at
   the first sub-topology records lane by the consumed bytes, timers by StoatFlow's serialization). Switching a **key** serializer from Confluent's prefix to header mode changes the
   key bytes, hence partitions, in any client (Confluent's warning) — keep keys in prefix mode or treat it as a re-key.
@@ -107,6 +108,23 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
 - **Avro:** no StoatFlow serde — use Confluent `SpecificAvroSerde`. `stoatflow.schema-registry-url` in YAML
   propagates only to *default* serdes; per-operator Avro serdes must be `configure(mapOf("schema.registry.url" to url), isKey)`
   by hand. Pin Apache `kafka-clients` (Confluent pulls `-ccs`). Tests use `mock://…`.
+- **The default serdes' other properties** — `stoatflow.app-configs`, the application's own properties (Kafka
+  Streams' `originals()` beside the settings), a free-form map of dotted keys handed as given to both default serdes
+  (never to a Kafka client), on top of the application's settings under Kafka Streams' keys (the shape KS hands its
+  default serdes); the same map reaches every class created by name that implements `Configurable` and every
+  context's `appConfigs()` (see `processor-api.md`): `basic.auth.credentials.source: USER_INFO` +
+  `basic.auth.user.info: ${secret:sr-user-info}`, `bearer.auth.credentials.source: STATIC_TOKEN` + `bearer.auth.token`,
+  `auto.register.schemas: false`, `use.latest.version`, `value.subject.name.strategy`,
+  `schema.registry.ssl.truststore.*`. Code: `streamsConfigOverrides { appConfigs(mapOf(...)) }`;
+  `Properties`: `stoatflow.app-configs.<key>`. `schema.registry.url` is refused inside it (use
+  `schema-registry-url`). Only the *default* serdes get it — a `Consumed.with(...)` serde is never configured (KS
+  parity). The `TopologyTestDriver` configures the default serdes for every topology, stateless included.
+- **A registry login** (Confluent Cloud): `https://<key>:<secret>@psrc-….confluent.cloud` in `schema-registry-url` (a
+  comma-separated list is fine), or `basic.auth.user.info` in `app-configs`. Confluent's serdes send a URL's
+  login only when `basic.auth.credentials.source=URL` is in their configure map (its documented default never reaches
+  them), so StoatFlow adds that key to the default serdes when the URL carries a login and `app-configs` sets
+  no basic or bearer source (an explicit source wins). A hand-built serde needs both keys. The login is sent as written
+  — `%40` is not decoded — so a password holding `@` cannot go in the URL: use `basic.auth.user.info`.
 - **Schema-registry subjects StoatFlow registers** (`TopicNameStrategy`: `<topic>-key` / `-value`). Every
   serialization without a real topic of its own uses an **app-scoped** topic name, one type per subject:
   - **store** → KS `changelogFor`: its backing source topic (`globalTable()`, `addGlobalStore()`, a read-only store,
@@ -120,6 +138,14 @@ StoatFlow type. Resolution: explicit serde on the operator config (`Consumed`/`P
     generated, never KS's; `<cogroup>-windowed` out of a windowed or session cogroup, whose key is `Windowed<K>`; also
     each input of a multi-parent Processor API node, which is untyped). One `Grouped`-named grouping feeding several aggregations shares one subject (store-named aggregations get their own); unrelated key streams on one
     name are refused at compile, all in one error, as KS refuses a duplicate internal topic;
+  - **boundary value**, serialized only to size it for the lane memory bound (a sample: the first 16 records, then at
+    most 1 in 64 and ten a second; never sent) → the boundary's topic, as its key; inputs of one join or cogroup that
+    share a name get `<app>-<name>-repartition-<input>` each (`-0`, `-1`); an FK join's left values
+    `<app>-<join>-subscription-registration-topic-vh`, right values `<app>-<join>-subscription-response-topic` (KS's);
+    a PK table–table join's values its table's store topic — one value type per subject. A missing subject (under
+    `auto.register.schemas=false`) stops nothing: one WARN names it and that crossing is priced at the input topic's mean
+    value size until a start after it is registered; an unreachable registry is retried, the crossing queuing at the
+    pre-heap-plan depth until a sample succeeds;
   - **timer key** → `<app>-<processor>-timer`; **scheduled source key** → `<app>-<source>-scheduled`;
   - **FK join** → `<app>-<join>-subscription-registration-topic-fk` / `-pk`, results cross under
     `<app>-<join>-subscription-response-topic`;
@@ -218,7 +244,10 @@ extension — no KS equivalent). Store-type precedence (Kafka Streams' order,
 KSC-100): an explicit `Materialized.as(supplier)` > `withStoreType` > a `StreamsBuilder(TopologyConfig)` store type >
 the application's `dsl.store.suppliers.class` (YAML `stoatflow.dsl.store-suppliers-class`; else the deprecated
 `default.dsl.store`, honoured from the application config too — KSC-162) > RocksDB default; neither setter clears
-the other, and with both set the supplier wins with one WARN. Same per side on `StreamJoined`. A
+the other, and with both set the supplier wins with one WARN. Same per side on `StreamJoined`. A store built from the
+builder's store type keeps it: a `StoatFlow` or `TopologyTestDriver` whose configuration names another class WARNs once
+and runs the topology as built (`dsl.store.format` and the two `fk-join.*` keys alike) — build the `StreamsBuilder`
+from the configuration it runs with. A
 `Stores.*WithHeaders` supplier keeps its headers under `.withoutRecordHeaders()` (the supplier wins, one WARN).
 
 **`DslStoreSuppliers`** (`io.stoatflow.core.state`, KIP-954 — Kafka Streams' shape): `keyValueStore(DslKeyValueParams)`,
@@ -326,14 +355,16 @@ every header. Never tell a user to put data in a `__stoatflow.v` or `__stoatflow
 step.
 
 Store handles: `KeyValueStore<K,V>` (`get`/`put`/`delete`, atomic `compute(key, fn)` / `merge(key, value, fn)` /
-`putIfAbsent(key, value)` — per key within a commit epoch, on every key-value store, headers-aware and `lruMap`
-included; `fn` runs under the store's lock, so it must be short, must never write a store, and on an `lruMap` store
-must never read another `lruMap` store — two lanes doing that in opposite order deadlock; an in-memory supplier's store
-used without its caching layer may call `fn` more than once, so `fn` must have no side effects; `fn` returns a new
+`putIfAbsent(key, value)` — per key, on every key-value store, headers-aware and `lruMap` included; on a store a
+Processor API node writes, `compute`/`merge` stay atomic across a commit barrier too (see Multi-key atomicity below);
+`fn` runs under the store's lock, so it must be short, must never write a store or take a lock, and on an `lruMap`
+store must never read another `lruMap` store — two lanes doing that in opposite order deadlock; while a barrier passes
+`fn` may run twice for one call (and an in-memory supplier's store used without its caching layer may call it more than
+once), so `fn` must have no side effects; `fn` returns a new
 value and never changes the current one in place — with a byte-array serde it is the store's own bytes, as a `get` /
 `fetch` result is, in Kafka Streams too);
 `WindowStore<K,V>` has the same three per window — `compute(key, windowStart, fn)`, `merge(key, value, windowStart, fn)`,
-`putIfAbsent(key, value, windowStart)` — atomic per window within a commit epoch, with the key-value rules for `fn`
+`putIfAbsent(key, value, windowStart)` — atomic per window, across a barrier like the key-value ones, with the key-value rules for `fn`
 (it may run more than once, so no side effects; it returns a new value and never changes the current one in place;
 a `null` result deletes the window; a
 duplicate-retaining store, i.e. a join buffer, throws `UnsupportedOperationException`; a window past retention is
@@ -475,11 +506,11 @@ exact, and a hot-standby replica does not sweep at all (it has no commit barrier
 the active's reclamation tombstones through the same restore seam, so its copy tracks the active within
 replication lag rather than growing until promotion. A standby that stops shedding is a real signal. Kafka Streams reclaims by dropping
 whole segments instead, and does not persist its observed stream time — StoatFlow does, so the grace
-floor survives a restart rather than being rebuilt from the first record after it. Its **changelog** is `compact` with unlimited retention (as KS's is, and for the same reason): one row per version means compaction cannot collapse them, and a delete policy would eventually remove the only row of a key written once and never updated. The topic is bounded by **explicit reclamation** instead — the sweep writes a tombstone for each version it removes locally, which is what gives compaction something to act on. Three clocks, only the first immediate: the read window (immediate), the sweep (within one `sweep-period-ms`), then the broker's compaction cadence. That third one matters because the log cleaner never touches the *active* segment, so StoatFlow sets `segment.ms` + `max.compaction.lag.ms` to the sweep period — floored at **five minutes**, below which the broker bound stops tracking the configured period — and `min.cleanable.dirty.ratio` to 0.1 when it creates the changelog; Kafka's own `segment.ms` default is **7 days**, and a changelog created before this shipped keeps it (reconciliation only adjusts `cleanup.policy`/`retention.ms`). The topic grows before it shrinks, since a version costs one extra key-sized record on its way out. `stoatflow.store.versioned.sweep.tombstones.total` lagging `…sweep.reclaimed.total` persistently means the local store is shedding but the topic is not.
+floor survives a restart rather than being rebuilt from the first record after it. Its **changelog** is `compact` with unlimited retention (as KS's is, and for the same reason): one row per version means compaction cannot collapse them, and a delete policy would eventually remove the only row of a key written once and never updated. The topic is bounded by **explicit reclamation** instead — the sweep writes a tombstone for each version it removes locally, which is what gives compaction something to act on. Three clocks, only the first immediate: the read window (immediate), the sweep (within one `sweep-period-ms`), then the broker's compaction cadence. That third one matters because the log cleaner never touches the *active* segment, so StoatFlow sets `segment.ms` + `max.compaction.lag.ms` to the sweep period — floored at **five minutes**, below which the broker bound stops tracking the configured period — and `min.cleanable.dirty.ratio` to 0.1 when it creates the changelog; Kafka's own `segment.ms` default is **7 days**, and a changelog topic that already exists keeps its own settings unless `stoatflow.changelog.reconcile-topic-configs` is on, which sets these only where the topic has no value of its own. A configured `min.compaction.lag.ms` above the `max.compaction.lag.ms` takes its place, also one set on the topic by hand (Kafka refuses the two together). On a cluster that refuses that tuning (Confluent Cloud outside dedicated clusters: `max.compaction.lag.ms` ≥ 7 days, `segment.ms` ≥ 4 h, no `min.cleanable.dirty.ratio`), the changelog is created without the keys the cluster's refusals name, and only those (`segment.ms` back to a plain changelog's one day first; on Confluent Cloud, with a sweep period under 4 h (the 15-min default), it ends at those defaults: `segment.ms` one day, `min.compaction.lag.ms` 0, while a longer sweep period keeps its own `segment.ms` — a refusal naming no key swaps all three for the defaults, then drops the defaults if refused again), with one WARN naming what it lacks and the cluster's reasons, and the topic sheds reclaimed versions on the cluster's own compaction schedule; a value set through `withLoggingEnabled(...)` is never left out — refused, it fails the start. The topic grows before it shrinks, since a version costs one extra key-sized record on its way out. `stoatflow.store.versioned.sweep.tombstones.total` lagging `…sweep.reclaimed.total` persistently means the local store is shedding but the topic is not.
 
 **Window/session retention is a minimum bound on a persistent store.** Expiry drops whole segments, so the one containing `watermark - retention` is retained in full: effective retention is **up to** `retention + segmentInterval`. Segments are sized `max(retention / 3, 60 s, windowSize)` on every persistent DSL or `Stores`-built window store (the stream-stream join buffers included) and `max(retention / 3, 60 s)` on every persistent session store (no window size); in-memory stores are not segmented at all; a hand-built non-segmented store — nothing the DSL or `Stores` builds — omits the window-size term. Where the divisor governs that is **up to 4/3x** what you configure; where `windowSize` governs — segmented only, and the default for `TimeWindows.ofSizeWithNoGrace`, which makes `retention == windowSize` — it is **up to 2x**. Below about three minutes of retention the 60-second floor governs **provided `windowSize <= 60 s`** — a larger window still wins (at `retention = 2 min, windowSize = 90 s` the interval is 90 s, for an effective 3 min 30 s). Being on the floor also says nothing about the segment *count*. Segments are fixed-width and epoch-aligned, so the count is `retention / segmentInterval` whole intervals plus the boundary one when the watermark lands on a segment edge, and `ceil(retention / segmentInterval) + 1` in the worst phase — the same number when the retention divides evenly, one higher when it does not — size against the maximum. 2 min of retention on a 60 s interval keeps three; 120 s over 90 s segments keeps two or three depending on phase. A single segment is never guaranteed. That assumes one uniform layout: after a retention or interval change, existing segments keep the span they were recorded with (ADR-141), so until they age out the live set is a mix of widths and the formula does not apply — size against `retention + the widest existing span` through that transition. That floor regime is also a *large* multiple rather than a small one: `retention + 60 s` is **3x** at 30 s retention, and it applies to StoatFlow as much as to KS (ADR-141), so it is not a KS-only footnote. Under `EmitStrategy.onWindowClose()` expiry is gated on the durable emit frontier instead of the committed watermark, adding a further `(watermark - emit frontier)` term that the retention contract does not bound. The in-memory stores drop per record, so they retain exactly **1x** — switching `StoreType` changes observable retention. Kafka Streams sizes segments `max(retention / 2, 60_000)` on both backends, so it keeps up to 3/2x: a ported app retains somewhat **less** here on join buffers and session stores, and **more** on a default windowed aggregation. Not configurable (ADR-030, ADR-141).
 
-**Changing retention on an existing segmented store is safe** (ADR-141): each segment records its own time range on disk, so the change remaps rather than reinterpreting what is already there — no restore, unlike Kafka Streams. (Join buffers remap too since 2026-09-03; only a hand-built non-segmented store keeps the interval in every key, where a retention change that moves it needs a restore.) Changing the **window size**, switching **plain↔timestamped**, changing the store type, or flipping `retainDuplicates` cannot remap, and the changelog holds the old layout too (a window changelog key carries the window start only), so none is rebuilt from it: each is detected at startup and a store whose changelog is its recovery source refuses to start, naming the field that moved and both values (KSC-150). A store with no changelog refuses as well, naming every affected store — `stoatflow.state.layout-mismatch: wipe-and-restore` accepts the loss and starts those stores empty. A stream-stream join's `JoinWindows` change is the exception: a join reads its buffers by record timestamp, so it is adopted with no restore.
+**Changing retention on an existing segmented store is safe** (ADR-141): each segment records its own time range on disk, so the change remaps rather than reinterpreting what is already there — no restore, unlike Kafka Streams. (Join buffers remap too since 2026-09-03; only a hand-built non-segmented store keeps the interval in every key, where a retention change that moves it needs a restore.) Only the local store changes: an existing changelog topic keeps its `retention.ms`, so for a **longer** retention raise the topic's first (the new retention + 1 day) or restart with `stoatflow.changelog.reconcile-topic-configs: true` — otherwise a later full restore misses the older records. Changing the **window size**, switching **plain↔timestamped**, changing the store type, or flipping `retainDuplicates` cannot remap, and the changelog holds the old layout too (a window changelog key carries the window start only), so none is rebuilt from it: each is detected at startup and a store whose changelog is its recovery source refuses to start, naming the field that moved and both values (KSC-150). A store with no changelog refuses as well, naming every affected store — `stoatflow.state.layout-mismatch: wipe-and-restore` accepts the loss and starts those stores empty. A stream-stream join's `JoinWindows` change is the exception: a join reads its buffers by record timestamp, so it is adopted with no restore.
 
 After a retention *narrowing*, existing segments keep the span they were written with, so disk frees gradually and effective retention stays at `retention + the widest existing span` until they age out. One `INFO` line at startup says so.
 
@@ -507,18 +538,26 @@ compound operation, is the other use: one shared instance around the read and th
 **From a punctuator** (ADR-154): `withLock` / `withLocks` first waits for the run's exclusive work at the next commit
 barrier — the sub-topology's record lanes are stopped there — and only then locks, so the lock is uncontended. Any
 **other** lock, semaphore or pooled resource a punctuator shares with `process()` must not be held across the
-punctuator's first store, timer or `KeyLockManager` access: a lane blocked on it in `process()` never reaches the
-barrier the punctuator waits for, and the commit-stall watchdog (`stoatflow.commit-stall.threshold-ms`, 45 s) stops
-the app, the exclusive-work WARN naming the punctuator. Take it after the first store access, or release it before.
+punctuator's first store, timer or `KeyLockManager` access, or its first write to a global or read-only store: a lane
+blocked on it in `process()` never reaches the barrier the punctuator waits for, and the commit-stall watchdog
+(`stoatflow.commit-stall.threshold-ms`, 45 s) stops the app, the exclusive-work WARN naming the punctuator. Take it after the first store access, or release it before.
 
-**The boundary of what any lock can do:** `compute()`/`merge()` — key-value and window alike — are atomic
-**within a commit epoch**.
-Across a barrier rotation neither `compute()` nor a `KeyLockManager` lock is sufficient — a lane still
-draining epoch N is structurally forbidden from reading a value another lane wrote into epoch N+1 (that
-would import uncommitted state into a committed transaction), so the two writes can derive from the same
-base and one is durably lost. **A lock cannot create the safe ordering, only make it deterministic when
-it already exists.** It is unreachable while the key you *store under* is the key the record is *laned
-by*. Two shapes break that:
+**Across a commit barrier:** a lane still draining epoch N must not read a value another lane wrote into
+epoch N+1 (that would import uncommitted state into a committed transaction). On a **key-value or window
+store a Processor API node writes**, `compute`/`merge`/`put`/`delete` from a lane behind the barrier also
+apply to the open epoch's value of the entry, so no update is lost:
+
+- `fn` may run twice for one call (serdes, and a DSL aggregator on such a store, too) — no side effects,
+  cheap, no blocking call, no lock.
+- A call returns its own epoch's value, so a forwarded count can be one short until the key's next update.
+- After a restart the order of two updates around a barrier can differ — fine for commutative ones.
+- `putIfAbsent` and a `KeyLockManager` get-then-put are exact across a barrier under at-least-once only;
+  under exactly-once they hold within one epoch. Inside the lock, write with `compute`/`merge` of the delta.
+- Session and versioned stores are not covered: a lock there holds within one epoch.
+- Only the app's own processing threads are covered — not a thread the application starts itself.
+
+None of this arises while the key you *store under* is the key the record is *laned by*. Two shapes
+break that:
 
 1. A many-to-one re-key into a Processor API node under `stoatflow.topology.processor-api-key-affinity: off`
    (the default). Remedy: `repartition()` or `presumed`, never a lock. The provable case — a proven
@@ -528,11 +567,13 @@ by*. Two shapes break that:
 2. **Writing a store key that is not the record key** — which is exactly what the atomic operations
    (one computed key of a key-value or window store) and `withLocks` (several keys, or a session or versioned
    store) are for (the transfer above; or many `orderId`s updating one `customerId` aggregate). Computed inside the
-   processor at runtime, so no compile-time check can see it. The lock still does real work *within*
-   an epoch; it simply does not extend across a rotation.
+   processor at runtime, so no compile-time check can see it. Prefer `compute`/`merge`; where a lock is
+   needed, it is exact across a barrier under at-least-once only.
 
-When advising on `withLocks`, say both halves: it serialises the keys within an epoch, and the
-rotation boundary is outside its reach. Do not claim locks make cross-key updates unconditionally safe.
+When advising on `withLocks`, say both halves: it serialises the keys, and under exactly-once (or on a
+session or versioned store) only within an epoch. For an exact result under every interleaving, re-key
+onto the computed key and aggregate with the DSL. Do not claim locks make cross-key updates
+unconditionally safe.
 
 A third shape needs no store-key mismatch: **Processor API nodes in different sub-topologies connecting one store**
 (a re-key between them splits them). Their lanes cross barriers at different times, so one key's writes can land in
@@ -647,7 +688,7 @@ nullable, `KeyQuery.withKey<String, Long?>(key)`.
 ## Error handling & DLQ
 
 Three handlers (config props / `streamsConfigOverrides {}` / YAML FQCN): `deserializationExceptionHandler`,
-`processingExceptionHandler`, `productionExceptionHandler`. Decisions: `CONTINUE`, `FAIL`, `RETRY` (production
+`processingExceptionHandler`, `productionExceptionHandler`. Decisions: `RESUME`, `FAIL`, `RETRY` (production
 only). Built-ins (`io.stoatflow.core.exception`):
 
 - Deser: `LogAndFailDeserializationExceptionHandler` (default), `LogAndContinue…`, `DeadLetterQueue…`
@@ -663,26 +704,61 @@ productionExceptionHandler(
     DefaultProductionExceptionHandler(dlqTopic = "my-app.production-errors.dlq"))
 ```
 
+**One dead-letter topic for the log-and-continue handlers** (YAML too): `stoatflow.dead-letter-queue-topic` (KS
+`errors.dead.letter.queue.topic.name`, `Builder.deadLetterQueueTopic(...)`). Both `LogAndContinue…` handlers read it,
+named in YAML or passed in code, and dead-letter each skipped record (the `DeadLetterQueue…` handler's record:
+`__stoatflow.errors.*` headers; a processing key/value as bytes when `ByteArray`, else `toString()`). `LogAndFail…` and
+`DefaultProductionExceptionHandler` write none (a `FAIL` holds the offsets, the record replays; a retriable send error is
+retried and delivered — KS writes one on `FAIL`, KSC-168); give the production handler a `dlqTopic` in code for its dead
+letters. A handler instance keeps the topic of the first configuration built with it — a second configuration (or a
+`copy()`) that would change it is refused, so give each configuration its own instance. Not accepted under
+`stoatflow.app-configs`. A user handler named by class gets it in `configure(map)` under the KS key. Set while every
+handler slot holds a built-in that writes none (the defaults included), it logs one WARN when the configuration is
+built, naming the handlers that would; a handler class of the app's own in any slot keeps it quiet.
+
+```yaml
+stoatflow:
+  processing-exception-handler: io.stoatflow.core.exception.LogAndContinueProcessingExceptionHandler
+  dead-letter-queue-topic: my-app.dlq
+```
+
+To dead-letter the **original record** from a handler of your own, build it from `ErrorHandlerContext.sourceRawKey()` /
+`sourceRawValue()` — the source record's bytes, also after a key change. Filled for a deserialization failure, a
+processing failure, an output key or value that cannot be serialized, and a throwing partitioner. `null` for a refused
+send, a record no topic delivered, and a result of `suppress(untilTimeLimit)` / `suppress(untilWindowCloses)` (KS keeps
+those): use the record the handler is given. An own processing or production handler makes StoatFlow keep these bytes on
+the heap for each record in flight; the built-in ones do not. Never modify the arrays. `timestamp()` / `headers()` are
+the failed record's: when event times can be negative, stamp a dead letter with `null` instead of a negative
+`timestamp()`, which `ProducerRecord` refuses.
+
+**A record no topic delivered** (a punctuation, a timer, a scheduled source, a window close, an `untilBarrier` flush, and
+what they forward): `topic()` is `null`, `partition()` / `offset()` are `-1`, and the dead letter's
+`__stoatflow.errors.topic` header is present with a `null` value — null-check it before decoding. A punctuator's or
+scheduled source's own failure also passes `record = null` to the processing handler. All as in KS. To tell them apart,
+cast to `ProcessingContext` and read `sourceTopic`: `__punctuator`, `__timer`, `__scheduled_source`,
+`__scheduled.<name>`, `__watermark`, `__barrier` (🆕 KSC-169).
+
 **Create the dead-letter topic before the start.** Every topic a handler declares in `deadLetterTopics()` — the
-built-in DLQ handlers declare their `dlqTopic`; a deserialization handler's only when the topology reads a Kafka
+built-in DLQ handlers declare their `dlqTopic`, a log-and-continue handler reading `dead-letter-queue-topic` declares that; a deserialization handler's only when the topology reads a Kafka
 topic, a production handler's only when it has a sink — is checked at `start()` with the static sink topics; a missing
 one refuses the start with `MissingOutputTopicException` (KSC-148). A handler class written to set a built-in DLQ
 handler from YAML should override `deadLetterTopics()` to return its delegate's. Opt-out (clusters relying on broker
 auto-creation only): `stoatflow.validation.validate-output-topics: false`.
 
-**Every `CONTINUE` is counted** (Kafka Streams `dropped-records` parity), whatever the handler logs:
+**Every `RESUME` is counted** (Kafka Streams `dropped-records` parity), whatever the handler logs:
 `stoatflow.dropped.records.total{reason=deserialization|processing|production}`, and the dead letters it sent as
-`stoatflow.dlq.records.sent.total{source=…}`. A deserialization or production `CONTINUE` also WARNs with the
-exception, rate-limited (once a minute per partition / output topic — KS logs every one); a processing `CONTINUE` is
-logged by the handler only. Under exactly-once a production `CONTINUE` counts the source record the poison replay
+`stoatflow.dlq.records.sent.total{source=…}`. A deserialization or production `RESUME` also WARNs with the
+exception, rate-limited (once a minute per partition / output topic — KS logs every one); a processing `RESUME` is
+logged by the handler only. Under exactly-once a production `RESUME` counts the source record the poison replay
 skips. The TopologyTestDriver asks all three handlers and counts the same, through the configured
 `InstrumentationCallback`.
 
 Deser + processing defaults are **fail-fast** (no silent drops unless opted in). DLQ records ride the
-**same transactional producer** (atomic on the barrier) — and only a `CONTINUE` verdict writes them:
+**same transactional producer** (atomic on the barrier) — and only a `RESUME` verdict writes them:
 a **`FAIL` aborts the failing epoch** (offsets held, outputs discarded) and writes **no** dead letter
 on the processing/sync-production paths, because the record is preserved and replays on operator
-restart. A deserialization `FAIL` keeps the graceful stop instead — the failed record never enters the
+restart — dead letters passed to `Response.fail(...)` there are dropped with a WARN naming their topics (KSC-171; Kafka
+Streams writes them). A deserialization `FAIL` keeps the graceful stop instead — the failed record never enters the
 offset tracker, so the shutdown commits the pre-poison outputs and stops *before* the poison — and it
 writes no dead letter either. The processing handler renders its verdict **once** per failure (a FAIL
 is not re-offered at ancestor DAG levels). Its `context.headers()` and `record.headers()` are one copy of the failing
@@ -717,7 +793,7 @@ non-retriable one; under `AT_LEAST_ONCE` it is treated as `FAIL` — the app sto
 replays the epoch, where Kafka Streams revives the task in place (KSC-151).
 `DefaultProductionExceptionHandler` is asked about an asynchronous failure only when it has a `dlqTopic`;
 without one such a failure stops the app under both guarantees.
-Under `AT_LEAST_ONCE` there is no transaction to poison: `CONTINUE` sends the dead letter with the next
+Under `AT_LEAST_ONCE` there is no transaction to poison: `RESUME` sends the dead letter with the next
 commit and commits past the record (no replay); `FAIL` stops that commit before it writes anything.
 `FAIL` holds the offsets and stops, so an operator restart replays the epoch — on **every** path, under
 both guarantees: the
@@ -733,10 +809,10 @@ without a `dlqTopic`, the default), a changelog record, a dead letter (KSC-147: 
 about those two), a fatal producer error. **A handler that throws, or returns `null` or a `null` dead-letter record (Java), is a `FAIL` too**, on every
 path — synchronous serialization/send/partitioner failures included, never re-offered to the processing handler (with a
 `REPLACE_THREAD` uncaught-exception handler a synchronous one restarts in place first, as any synchronous `FAIL`); a
-processing or deserialization handler that throws, or returns `null` or a `null` dead-letter record, is a `FAIL` as well, and so is a synchronous `CONTINUE` whose dead
+processing or deserialization handler that throws, or returns `null` or a `null` dead-letter record, is a `FAIL` as well, and so is a synchronous `RESUME` whose dead
 letters cannot be sent. The commit stops, the offsets are held, the restart sends again; a send failure is never committed past
-without a handler's `CONTINUE`. A record too large for its topic therefore crash-loops (as in Kafka Streams)
-until the topic's `max.message.bytes` is raised or a DLQ handler answers `CONTINUE`.
+without a handler's `RESUME`. A record too large for its topic therefore crash-loops (as in Kafka Streams)
+until the topic's `max.message.bytes` is raised or a DLQ handler answers `RESUME`.
 
 **Under exactly-once the production handler is asked at most once about each error, and only about a record's own
 failure** (KSC-167). Once a send fails, Kafka
@@ -748,7 +824,7 @@ wrapping a failed send's error, and the broker's batch-level `InvalidTimestampEx
 fails with a `KafkaException` ("…part of a batch which had…"): the handler is asked about the refused record alone. A
 `TransactionAbortableException` without a cause is an abort of the whole transaction, no record's own: every record
 carrying it replays, the first too, unasked. A handler that answers
-`CONTINUE` by type, such as Kafka Streams' documented one for `RecordTooLargeException`, so skips only the input record
+`RESUME` by type, such as Kafka Streams' documented one for `RecordTooLargeException`, so skips only the input record
 whose output failed. When the broker fails a whole batch with one error, the handler sees the batch's first record; each
 further record is asked about in a later replay round, from the poison-replay budget. An error Kafka reports as one
 shared object (no message of its own) is likewise asked about once per replay round. A batch Kafka expires past the
@@ -771,9 +847,9 @@ handler is asked about —
 a changelog record, a dead letter, an output under `requiresAsyncRouting() == false` — that fails on its own stops the
 epoch at its commit, offsets held, its topic named, with advice that fits its failure
 (a timestamp refusal on an output adds that a handler routing asynchronous failures — `requiresAsyncRouting()` true, a
-custom handler by default or the default one with a `dlqTopic` — would be asked, and its `CONTINUE` skips the record;
+custom handler by default or the default one with a `dlqTopic` — would be asked, and its `RESUME` skips the record;
 under exactly-once one a replay reads again, never an output with no source record — a window's final result, a
-punctuator's output — where a `CONTINUE` stops the application too): a size or timestamp refusal
+punctuator's output — where a `RESUME` stops the application too): a size or timestamp refusal
 fails again after the restart until fixed; a send past the delivery timeout (under exactly-once 40 s by default, 5 s below
 `stoatflow.commit-stall.threshold-ms`; under at-least-once `stoatflow.commit-barrier.timeout-ms`; a broker outage) goes through on the restart once the brokers recover (KSC-151); a send to a topic missing from the
 cluster fails the same way, after that timeout — create the topic, or fix its name (a missing ACL is no timeout: Kafka
@@ -793,19 +869,23 @@ output carries its input record's event time (Kafka Streams parity), so a far-fu
 producer clock running ahead — is refused with `InvalidTimestampException`, non-retriable.
 `DefaultProductionExceptionHandler` answers `FAIL` for it even with a `dlqTopic` (it writes a dead letter, and another
 at every restart). The application's error is a `StreamsException` naming the topic, the record's timestamp, how far
-ahead it is, the config and the remedies (one ERROR is logged at the first refusal no handler answered `CONTINUE`); its cause is the original
-failure. Changelog records and dead letters carry the producer's send time and are never refused for this. An output
+ahead it is, the config and the remedies (one ERROR is logged at the first refusal no handler answered `RESUME`); its cause is the original
+failure. Changelog records and the built-in handlers' dead letters carry the producer's send time and are never
+refused for this. A dead letter a custom handler stamps with the failing record's timestamp (Kafka Streams'
+`ExceptionHandlerUtils` does, with `context.timestamp()`) is refused like the record; no handler is asked about a dead
+letter's send, so the application stops on every start, its error naming the dead-letter topic and saying to build the
+dead letter without a timestamp — build dead letters with a `null` timestamp. An output
 under `requiresAsyncRouting() == false` (the default handler without a `dlqTopic`) asks no handler: its error says so
-and offers no `CONTINUE`. Remedies:
+and offers no `RESUME`. Remedies:
 raise the limit on the output topics (the dependable one), or a custom production handler that answers
-`continueProcessing(deadLetters)` for the refused record — an `InvalidTimestampException`, or an
+`resume(deadLetters)` for the refused record — an `InvalidTimestampException`, or an
 `InvalidRecordException` when a batch held several, either carrying the broker's text "Timestamp … of message with
 offset … is out of range. The timestamp should be within […]" — and delegates the rest to
 `DefaultProductionExceptionHandler`. Match the broker's text, which names the refused record, not the type alone. Under
 exactly-once Kafka also fails every batch the producer had not sent yet, for any topic, with an
 `InvalidTimestampException` that names no record ("One or more records have been rejected due to invalid timestamp");
 StoatFlow replays those records and never hands them to the handler (KSC-167, above: Kafka Streams asks about each).
-Under exactly-once `CONTINUE` cannot skip an output with no source record — a window's final result, a punctuator's,
+Under exactly-once `RESUME` cannot skip an output with no source record — a window's final result, a punctuator's,
 timer's or scheduled source's output, a suppressed record emitted in a later epoch: the application stops on it as on a
 `FAIL` (the error says so and names the topic), and raising the limit is the only remedy. Under exactly-once each skip
 also aborts and replays its epoch, from the poison-replay budget (`stoatflow.commit-barrier.max-poison-replays`,
@@ -813,7 +893,7 @@ default 10 per minute): the handler suits an occasional refusal; an upstream clo
 budget and stops the application anyway — fix that clock, or raise the limit. The other records of the refused record's producer batch fail too, with a
 `KafkaException` ("…part of a batch which had … invalid records"): under exactly-once the handler is never asked about
 them — the epoch replays with the refused record quarantined; under at-least-once answer
-`continueProcessing(deadLetters)`, since a `RETRY` there is a `FAIL` (their output then goes to the DLQ,
+`resume(deadLetters)`, since a `RETRY` there is a `FAIL` (their output then goes to the DLQ,
 `__stoatflow.errors.target.topic` naming its topic). Kafka's batch-mate text
 does not say which record failed the batch, and the handler cannot find out (a batch-mate's failure can reach it before
 the refused record's), so the check also matches the batch-mates of a record the broker refused for another reason: that
@@ -823,12 +903,17 @@ handler for refused timestamps".
 
 Loss is bounded to the poison record's **own** outputs across every sink it fans out to — not zero — and a
 poison derived from **accumulated state** never converges (the next record on that key reproduces it).
-Each replay spends `stoatflow.commit-barrier.max-poison-replays`, an **in-memory** budget, so `CONTINUE`
+Each replay spends `stoatflow.commit-barrier.max-poison-replays`, an **in-memory** budget, so `RESUME`
 is bounded per process rather than end to end. Alert on `stoatflow.dlq.poison.replays.total`; prevent the
 class by sizing the destination topic's `max.message.bytes`. A poison emitted by a punctuator, window
 close, suppression flush, timer or scheduled source cannot be replayed at all — the runtime names the
 plane and stops.
 
 For business-rule rejections, use ordinary `filterNot(...).to("…dlq")` routing, not the exception
-handlers. Custom handlers implement `handle(ErrorHandlerContext, record, exception)` returning a response
-(e.g. `ProcessingHandlerResponse.continueProcessing()` / `.fail()`).
+handlers. Custom handlers override Kafka Streams' `handleError(ErrorHandlerContext, record, exception)` (in Kotlin a
+processing handler's `record` is `Record<*, *>?`) and answer the handler's nested `Response` — `resume()`,
+`resume(deadLetters)`, `fail()`, production also `retry()`; Java writes `Response.resume()`, Kotlin
+`ProcessingExceptionHandler.Response.resume()`. A handler is a class, never a lambda. A production handler also
+overrides `handleSerializationError(context, record, exception, origin)` for a key or value that cannot be serialized
+(the original key and value, origin `KEY` / `VALUE`): its default answers `FAIL`, so a handler that overrides only
+`handleError` stops the application there, as in Kafka Streams. A handler that wraps another forwards both.

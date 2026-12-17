@@ -41,7 +41,21 @@ WARN at startup, and the `Record lanes: …` INFO line shows each count, the thr
 Skewed keys won't benefit (per-key ordering pins a key to one lane). Fixed at startup — changing it needs a
 restart. `stoatflow.lanes.queue-capacity` is the backpressure buffer per lane: unset, the heap plan sizes it — up to
 4096 records per queue, bounded in bytes by the queue's share of the lane budget (an empty queue always takes one
-record); set, that many records and no byte bound (300 with the heap plan off). Lane count is
+record); set, that many records and no byte bound (300 with the heap plan off). A record crossing into another
+sub-topology after a re-key is priced by its own value — exact for `byte[]` / primitives, a `String` at its length
+times the crossing's sampled bytes per char, the size it was read with when forwarded unchanged, else a sample serialized with the value serde Kafka Streams would write the
+repartition topic with (`Grouped`, `Repartitioned`, `StreamJoined`, `Joined` or `Materialized`, else the stream's, else
+`default.value.serde`): the first 16 records, then at most 1 in 64 and ten a second per crossing, one sample at a time
+(a lane that finds one running prices at the mean rather than wait; the sampling lane runs the serde inline, so a
+schema registry that does not answer stalls it until it answers, as at a source or a sink) — a few ns a record,
+never a serialize per record; unchanged values are sampled too, so one grown in place is repriced. A schema-registry
+serde looks up or registers each crossing's value subject (the serdes reference lists them). No serde can write the
+value (a typed value under the unset `ByteArray` default, a serde refusing the type, a subject missing under
+`auto.register.schemas=false`): one WARN naming the crossing, the subject and the fix (`Grouped.with` /
+`Repartitioned.with` / `default.value.serde`, or register the subject), priced at the input topic's mean value size until
+the next start. The serde fails transiently (registry or network outage): the crossing keeps its sampled
+mean and retries with a back-off; before it has one, a lane forwarding those records waits once the queue holds 285
+(the pre-heap-plan depth). Lane count is
 **decoupled from the input partition count**.
 
 ## Commit cadence (self-tuning)
@@ -55,7 +69,7 @@ stoatflow:
     min-interval-ms: 150
     max-interval-ms: 5000
     interval-factor: 1.5
-    timeout-ms: 60000       # SAFETY bound, not a cadence knob (must be > interval-ms)
+    timeout-ms: 60000       # SAFETY bound, not a cadence knob (must be > interval-ms capped at max-interval-ms)
 ```
 
 Lower the bounds for latency-sensitive work; raise them for throughput (fewer, larger transactions).
@@ -270,9 +284,11 @@ The data hit ratio comes from ticker-only RocksDB statistics, on by default (no 
   A growing residue is fragmentation or native memory outside every pool.
 - **Pressure valve:** above 90 % anonymous memory of the limit, or rising `memory.high` events, the engine lowers the
   block cache 20 % per step (at most every 30 s, floor 32 MiB), WARNs each step, and raises it back in 10 % steps
-  after 5 minutes below 80 %. Both backends. It never steps a cache whose evictable part (usage less memtable reservations and pinned blocks) is no more than the
-  step leaves; once the
-  cache can give no more it WARNs once that the memory is outside it. `stoatflow.memory.valve.steps.total`; a stepping
+  after 5 minutes below 80 %. Both backends. A step is taken only when it can evict at least 1 MiB — it evicts from
+  the evictable part (usage less memtable reservations and pinned blocks) down to the lowered capacity, so a full
+  cache is stepped whatever share is pinned; the step WARN says `(up to N MiB evictable)`. Once the cache can give no
+  more (at its floor, holding no more than a step leaves, or all memtables and pinned blocks) it WARNs once that the
+  memory is outside it. `stoatflow.memory.valve.steps.total`; a stepping
   valve means the container is too small — raise the limit or lower the heap.
 
 ## Small pods
@@ -361,6 +377,14 @@ aggregation and session store). Each segment records its own time range on disk,
 local state for the same change. The stream-stream join buffers are segmented too (since 2026-09-03), so
 a changed join window remaps the same way; only a hand-built non-segmented store
 keeps the interval in every key, where a retention change that moves it needs a restore.
+
+**For a longer retention, raise the changelog topic first.** A window/session changelog deletes by age at the store's
+retention + 1 day, and StoatFlow leaves an existing topic as it is: raise only the store's retention and a later full
+restore misses the older records. Either set the topic's `retention.ms` to the new retention + 1 day before the
+restart, or restart with `stoatflow.changelog.reconcile-topic-configs: true`. A longer stream-stream join grace needs
+it on both buffers' changelogs. The start WARN about existing topics marks each topic that can delete records its store
+still needs. A shorter retention puts nothing at risk, and StoatFlow never shortens the topic's, reconcile on or off:
+to free the space, lower the topic's `retention.ms` by hand once the app has caught up.
 
 - Segments are sized `max(retention / 3, 60s, windowSize)` on every DSL window/session store
   (`max(retention / 3, 60s)` only on a hand-built non-segmented one); not configurable. Below ~3 min of retention the

@@ -19,7 +19,9 @@ Read `references/stoatflow-primer.md` first. **Do not invent config keys** — e
    placeholders (`${VAR:-default}`, `${secret:name}`) are resolved at load — see below. Only
    `stoatflow.application-id` is required.
 2. **Typed `StreamsConfig.Builder`** (with `:core`) — `StreamsConfig.builder(applicationId, bootstrapServers)`
-   + fluent setters, or `streamsConfigOverrides { … }` in the runtime builder. A Kafka Streams
+   + fluent setters, or `streamsConfigOverrides { … }` in the runtime builder (applied over the YAML on every path;
+   `StoatFlowRuntime.builder().streamsConfig(config)` reads no YAML, and its `build()` refuses an override block
+   or a `configuration(...)` beside it). A Kafka Streams
    `Properties`/`Map` adapts in via `StreamsConfig.fromProperties(props).build()` / `fromMap(map).build()`
    — see `references/ks-config-mapping.md`. It takes the Kafka Streams keys **and every StoatFlow setting by its
    full YAML path**: `stoatflow.commit-barrier.capped-growth-factor: 2.0` is
@@ -58,8 +60,11 @@ runtime:
   (unset: the heap plan sizes it — up to 4096 records per queue with a byte bound; set: that many records, no byte
   bound; 300 with the heap plan off), `thread-type` (`PLATFORM` default | `VIRTUAL` — many lanes for blocking I/O;
   engine-wide, a WARN at startup for more `PLATFORM` lanes than cores).
-- **`stoatflow.commit-barrier`** — self-tuning barrier cadence: `interval-ms` (500 seed),
-  `min-interval-ms`/`max-interval-ms` (150/5000), `timeout-ms` (60000; **must be > interval-ms**; cascades
+- **`stoatflow.commit-barrier`** — self-tuning barrier cadence: `interval-ms` (500 seed — the first barrier's delay and the
+  scheduler's retry wait when no commit has signalled it, capped at `max-interval-ms` with a WARN; Kafka Streams' `commit.interval.ms` maps here),
+  `min-interval-ms`/`max-interval-ms` (150/5000 — the interval is `interval-factor` × the commit time within them, so
+  it sits near `min-interval-ms` unless commits are slow: raise `min-interval-ms` to commit less often),
+  `timeout-ms` (60000; **must be > the capped seed**; cascades
   to producer `transaction.timeout.ms`/`max.block.ms` and bounds `delivery.timeout.ms`: this value under at-least-once;
   under exactly-once it ends 5 s before `stoatflow.commit-stall.threshold-ms` — 40 s by default). Plus EMA/epoch-sizing
   knobs.
@@ -106,10 +111,21 @@ runtime:
   `state.format-downgrade: wipe-and-restore` (which rebuilds that store from its changelog: one full
   restore). An empty headers keyspace is dropped in place for free; a store with no recovery source
   (`withLoggingDisabled()`, or the changelog globally off) is refused regardless. A downgrade sheds
-  persisted headers, and re-enabling headers does **not** bring them back.
+  persisted headers, and re-enabling headers does **not** bring them back. `store-format`, `store-suppliers-class`
+  and `fk-join.*` are **build-time** settings: they reach a topology only through
+  `StreamsBuilder(TopologyConfig(config))` (the runtime's `topology(builder -> …)` does
+  that; a store a builder without a store type of its own builds still follows `store-suppliers-class`); a `StoatFlow` or `TopologyTestDriver` whose configuration sets one to another value than the topology was
+  built with WARNs once per setting and runs the topology as built.
 - **`stoatflow.changelog`** — `enabled`, `replication-factor` (-1 = broker default), `num-partitions` (3;
   per-store override via `Materialized.withChangelogNumPartitions(n)` and its siblings — prefer small
-  counts, and note the count is create-time immutable), `timer-num-partitions` (-1 = inherit). With
+  counts, and note the count is create-time immutable), `timer-num-partitions` (-1 = inherit),
+  `topic-configs` (a map of topic configs for every changelog StoatFlow creates, the timer store's included —
+  Kafka Streams' `topic.*`, e.g. `min.insync.replicas: 2`; a store's `withLoggingEnabled(config)` wins, and
+  `retention.ms` here never reaches a window or session store), `reconcile-topic-configs` (default `false`: an
+  existing topic is never changed, one WARN lists the differences; `true` applies every configured setting that
+  differs, but skips with a WARN one that could let the broker delete records a store still needs, such as a
+  shorter `retention.ms`, and never replaces a compaction setting the topic has a value of its own for with
+  StoatFlow's default, except a `min.`/`max.compaction.lag.ms` that conflicts with the other one you configure; needs `DescribeConfigs` / `AlterConfigs` on the topics). With
   `create-topics-if-not-exist: false`, pre-create the engine's own changelogs too — `describe()` does not list
   them: `<app>-stoatflow-watermark-changelog` (1 partition; any windowed aggregation, time-based `suppress` or
   stream-stream join), `<app>-<store>-emitfrontier-changelog` per `onWindowClose()` aggregation,
@@ -122,18 +138,34 @@ runtime:
 - **`stoatflow.ha`** — `mode` (`off` default | `active-standby`), `acceptable-recovery-lag`,
   `desired-standbys`/`max-standbys`, `failover-priority`, coordination/heartbeat knobs (see
   `stoatflow-operate`).
-- **`stoatflow.kafka.{consumer,producer,restoration-consumer,admin}`** — freeform client passthrough (the
-  user-override layer of each client's merge; see `references/ks-config-mapping.md` for the per-client layers). Keys
+- **`stoatflow.kafka.{consumer,producer,main-consumer,restoration-consumer,admin}`** — freeform client passthrough
+  (the user-override layer of each client's merge; `main-consumer` is Kafka Streams' `main.consumer.`, the processing
+  consumer alone, over `consumer`; see `references/ks-config-mapping.md` for the per-client layers). Keys
   are dotted, exactly as Kafka spells them (`group.id`, `max.poll.records`) — they reach the client as written.
+- **`stoatflow.app-configs`** — freeform map of the application's own properties (dotted; Kafka Streams'
+  `originals()` beside the settings), handed with the settings to both default serdes and to every class created by
+  name that implements `Configurable` (handlers, timestamp extractor, client supplier, processor wrapper, store type —
+  once, when the config is built; the client supplier when it is created), returned by every context's `appConfigs()`, never to a client: a Schema Registry login (`basic.auth.*`,
+  `bearer.auth.*`), `auto.register.schemas`, a subject name strategy, `schema.registry.ssl.*` (over https add
+  `schema.registry.ssl.endpoint.identification.algorithm: https`, or Confluent's client skips the hostname check),
+  `proxy.host` / `proxy.port`. Values from `${secret:…}`; `/config` and `StreamsConfig.toString()` mask secret-named
+  keys. Not `schema.registry.url` (that is `schema-registry-url`). The Schema Registry readiness check sends the same
+  login, TLS and proxy settings. `appConfigs()` hands values to user code unmasked. `Properties`:
+  `stoatflow.app-configs.<key>`; code: `Builder.appConfigs(map)`. Details in `stoatflow-build-topology`.
 - **`stoatflow.licence`** — `key`/`file`/`environment`/`environment-class`/`service`/`verbose-banner`, plus `source`
   (`configured` default | `registry`: adopt the one licence applied to the registry topic when the app configures
-  none; env `STOATFLOW_LICENCE_SOURCE`) and `registry.topic` (default `__stoatflow_licence`, history topic
+  none; env `STOATFLOW_LICENCE_SOURCE`) and `registry.topic` (default `__stoatflow_licence`, instances topic `<topic>_instances`, history topic
   `<topic>_history`; env `STOATFLOW_LICENCE_REGISTRY_TOPIC`) and `reporting.enabled` (daily usage report to
   `licensing.stoatflow.io`; unset = on for a trial, off otherwise; env `STOATFLOW_LICENCE_REPORTING_ENABLED`) (see
   `stoatflow-project-setup` for how the licence is supplied).
 - **`runtime.*`** — `http` (port 8080, `debug`), `metrics` (`prefix` `stoatflow`, `naming`
   `stoatflow|kafka-streams|both`, `common-tags`), `endpoints.info` (per-field toggles), `health`
-  (broker/schema-registry timeouts).
+  (broker/schema-registry timeouts). A runtime builder setter (`httpConfig(...)`, `metricsConfig(...)`,
+  `infoConfig(...)`, `configConfig(...)`, `healthConfig(...)`) replaces its section, in any call order.
+- **Kafka Streams' class keys** — `stoatflow.default-timestamp-extractor` (`default.timestamp.extractor`),
+  `stoatflow.default-client-supplier` (`default.client.supplier`), `stoatflow.processor-wrapper-class`
+  (`processor.wrapper.class`): class names with a no-arg constructor, configured with the app's settings +
+  `app-configs` when `Configurable`. Either spelling in `Properties`; both set to different values is refused.
 - **`logging.level`** — a map of logger → `TRACE|DEBUG|INFO|WARN|ERROR|OFF`; logger names as written
   (`org.apache.kafka`), `root` for the root logger.
 
@@ -168,7 +200,7 @@ StoatFlow knows every key, so it works out where each segment ends — nothing t
 
 | Map | One `_` in the entry is | Example variable → entry |
 |---|---|---|
-| `stoatflow.kafka.{consumer,producer,restoration-consumer,admin}` | `.` | `STOATFLOW_KAFKA_CONSUMER_MAX_POLL_RECORDS` → `max.poll.records` |
+| `stoatflow.kafka.{consumer,producer,main-consumer,restoration-consumer,admin}` | `.` | `STOATFLOW_KAFKA_CONSUMER_MAX_POLL_RECORDS` → `max.poll.records` |
 | `logging.level` | `.` | `LOGGING_LEVEL_ORG_APACHE_KAFKA_CLIENTS` → `org.apache.kafka.clients`; `LOGGING_LEVEL_ROOT` |
 | `stoatflow.topology.validation` | `-` | `STOATFLOW_TOPOLOGY_VALIDATION_PRESUMED_CROSS_LANE_READ` → `presumed-cross-lane-read` |
 | `runtime.metrics.common-tags` | `_` | `RUNTIME_METRICS_COMMON_TAGS_CLUSTER_NAME` → `cluster_name` |
@@ -223,7 +255,10 @@ stoatflow:
 ## Typos and strict mode
 
 - A key under `stoatflow`, `runtime` or `logging` that nothing reads WARNs once with the closest key
-  (`stoatflow.lanse: … did you mean stoatflow.lanes?`). A misspelt top-level section that nothing binds WARNs at
+  (`stoatflow.lanse: … did you mean stoatflow.lanes?`). A Kafka Streams key there, as a `STOATFLOW_…` variable or as
+  `-Dstoatflow.…` WARNs with what it is in StoatFlow: ignored and why (`num.standby.replicas`, `client.id`), the
+  StoatFlow key to set (`num.stream.threads is stoatflow.lanes.count here`), or the client section it belongs under. One
+  under `stoatflow.app-configs` WARNs too: it reaches the serdes and `appConfigs()` and sets nothing in StoatFlow. A misspelt top-level section that nothing binds WARNs at
   start: a near-miss of `stoatflow` (`stoatflw:`) as soon as the plugins and topology code have run (its keys are
   ignored, the bootstrap servers among them), one of `runtime` or `logging` once the application has started (a
   section bound during the start counts); `log-ging:` binds as `logging`. The application's own sections are left
@@ -233,7 +268,7 @@ stoatflow:
   does nothing. Dashed keys that are not client configs (Apicurio's `apicurio.registry.auto-register`) pass
   silently.
 - **`stoatflow.config.strict: true`** (default `false`; or `STOATFLOW_CONFIG_STRICT=true`) fails the start on an
-  unread key or a dashed Kafka client key instead of WARNing.
+  unread key or a dashed Kafka client key instead of WARNing; a variable and an `app-configs` key only WARN.
 
 ## The application's own configuration
 
@@ -257,7 +292,14 @@ sources and resolvers, plugins and tests: `references/app-configuration.md`.
 ## Rules
 
 - **Never invent a key** — validate against the schema / `references/config-reference.md`.
-- `commit-barrier.timeout-ms` **must be greater than** `commit-barrier.interval-ms`.
+- `commit-barrier.timeout-ms` **must be greater than** `commit-barrier.interval-ms` capped at `max-interval-ms` (a
+  seed above `max-interval-ms` is capped with a WARN, so a ported `commit.interval.ms: 60000` starts). To commit less
+  often raise `min-interval-ms`, with `max-interval-ms` at least as high — `max-interval-ms` alone changes nothing
+  while commits are fast. Keep both below `timeout-ms` (the producer's transaction timeout, capped by the broker's
+  `transaction.max.timeout.ms`, 15 min by default), and `commit-stall.threshold-ms` +
+  `commit-stall.poll-interval-ms` + `max-interval-ms` below it (`max-interval-ms` under 10 s at the defaults), or a
+  WARN at start, under either guarantee; under exactly-once a `min-interval-ms` at or above `timeout-ms` WARNs too
+  (every transaction outlives `transaction.timeout.ms`). `max-interval-ms` must be positive.
 - Precedence (highest first): environment variables → `-D` system properties → `STOATFLOW_CONFIG_FILES` overlays
   (YAML only) → the bundled `application.yml` → `application.yaml` → defaults; code `streamsConfigOverrides` wins
   last.

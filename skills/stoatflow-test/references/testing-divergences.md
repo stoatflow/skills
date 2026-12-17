@@ -66,17 +66,46 @@ update — or assert the state store's final value, or consolidate explicitly wi
 `emit.mode: on-barrier` under `test.driver.commit-per-pipe=false`, closing each epoch with `commitBarrier()`.
 This is a divergence from Kafka Streams, whose record cache does consolidate downstream emissions.
 
-## KSC-71 — stream-time advances per pipe
+## KSC-71 — the watermark advances per pipe, as the engine's
 
-`pipeInput` advances stream-time to the record's event-time (before the per-pipe commit). So window closes,
-stream-stream unmatched (LEFT/OUTER) results, `OnWindowClose` aggregations, and
-`suppress(untilWindowCloses)` flush when a **later-timestamped** record is piped — with **no explicit
+`pipeInput` advances the driver's watermark (before the per-pipe commit) to the engine's: the **minimum** over the
+newest event times of the topics piped so far — every topic counts from its first record, an intermediate topic, a
+global table's and a read-only store's included; a topic never piped holds nothing back. No out-of-orderness bound.
+So window closes, stream-stream unmatched (LEFT/OUTER) results, `OnWindowClose` aggregations, and
+`suppress(untilWindowCloses)` flush once the **last** input is piped past the close — with **no explicit
 `advanceWatermark`**:
 
 ```kotlin
 input.pipeInput("k", "a", windowStart)                 // in-window
-input.pipeInput("k", "b", windowStart + size + grace)  // past close → the window's result flushes here
+input.pipeInput("k", "b", windowStart + size + grace)  // past close → flushes here when `input` is the only input
 ```
+
+With several inputs (a join, a merge, a cogroup, a table beside a stream) each must pass the close:
+
+```kotlin
+left.pipeInput("k", "L", 10_000L)
+right.pipeInput("j", "R", 20_000L)
+left.pipeInput("x", "t", 400_000L)   // nothing yet: `right` holds the watermark at 20 000
+right.pipeInput("y", "t", 400_000L)  // now both unmatched results flush
+```
+
+**Porting from Kafka Streams:** its driver keeps one stream time per task, the highest timestamp of any record, so a
+ported test that piped one input far ahead to close another's window fails here. Pipe the lagging input too, call
+`driver.advanceWatermark(ts)`, or let it idle: `advanceWallClockTime` beyond its idleness timeout (the source's
+`withIdleness`, else `watermarkIdlenessTimeout`, 5 min; 0 never idles) takes a quiet input out of the minimum, as a
+running application marks a quiet partition idle. That raises the watermark only while another input is still active
+(piped within its own timeout). Pipes do not move the wall clock, so the advance usually idles every input, and with
+every input idle the watermark holds, as in the engine — pipe the active input after it:
+
+```kotlin
+driver.advanceWallClockTime(Duration.ofMinutes(6))  // `right` and `left` both idle: nothing moves yet
+left.pipeInput("x", "t", 400_001L)                   // `left` is active again, `right` idle: the window closes
+```
+
+A pipe to a topic that never reaches a window closes nothing there — the engine's behaviour, where Kafka Streams'
+driver would close it when both share a task. A topic the topology writes and reads back (`.to("T")`, then
+`stream("T")`) is an input too: a window's final results there hold the watermark at their own time, so a window
+behind `T` closes once `T` passes it or idles — release it the same way, or with `advanceWatermark`.
 
 **Eager suppress buffers:** the driver is one lane, so `maxRecords(n)` / `maxBytes(n)` with `emitEarlyWhenFull()`
 gives it the whole bound and it emits its oldest record on overflow (a single KS task). In the application each writer —
@@ -163,13 +192,17 @@ The driver applies the engine's event-time rules: every `Long` but `Long.MIN_VAL
 ## Exception handlers in the driver
 
 - **The deserialization handler is asked** about a piped (or intermediate-topic) record the source cannot
-  deserialize, as in production and in KS's driver: CONTINUE skips it (its offset used up, nothing processed, stream
-  time unmoved) and routes its dead letters to an output topic you read with `createOutputTopic`; the default handler
-  lets the deserializer's own exception out of `pipeInput`.
+  deserialize, as in production and in KS's driver: RESUME skips it (its offset used up, nothing processed, stream
+  time unmoved) and routes its dead letters to an output topic you read with `createOutputTopic`; under the default
+  handler `pipeInput` throws `DeserializationFailureException` with the deserializer's exception as its cause.
 - **The production handler is asked** about a sink's key/value serialization or `StreamPartitioner` failure — never
-  the processing handler: CONTINUE drops the record and routes its dead letters; FAIL (the default for a
-  serialization error) rethrows the original exception, which a processing-handler CONTINUE cannot swallow.
-- **Every CONTINUE is counted** on the configured `InstrumentationCallback` — `onDroppedRecord("deserialization" |
+  the processing handler: RESUME drops the record and routes its dead letters; FAIL (the default for a
+  serialization error) throws `ProductionFailureException` with the original as its cause, which a processing-handler
+  RESUME cannot swallow.
+- **A processing FAIL is a `StreamsException`**, as from KS's driver: `ProcessingFailureException` from `pipeInput`, a
+  `StreamsException` naming the punctuator's or timer's processor (or the scheduled source) from an advance. The cause is
+  the user's exception — a ported test asserting `StreamsException` and its cause passes unchanged.
+- **Every RESUME is counted** on the configured `InstrumentationCallback` — `onDroppedRecord("deserialization" |
   "processing" | "production")` and `onDeadLettersSent(source, count)` — as in production, so a test can assert a
   poison record was counted. Deserialization and production skips WARN once per topic under the driver (a running
   application WARNs at most once a minute per partition for deserialization, per output topic for production).
@@ -224,10 +257,10 @@ Cover a migrated or long-running application's first start with a broker test (`
 
 ## The production-fidelity caveat (retained divergence)
 
-TTD stream-time = `max(observed event-time)` with **no lag**. Production uses `BoundedOutOfOrderness(10s)`
-+ a `min`-across-partitions global watermark. So a window-close / join test that passes in the TTD emits
-**later** in production. To make production match the TTD, configure `forMonotonousTimestamps()` /
-`maxOutOfOrderness = 0` and account for per-partition idleness. The TTD has no partition buffers or head
+The TTD's watermark is the engine's `min` over its inputs (one partition per topic, the same idleness rule — KSC-71
+above) with **no lag**. Production also subtracts `BoundedOutOfOrderness(10s)` per partition and emits at a commit
+barrier. So a window-close / join test that passes in the TTD emits **later** in production. To make production match
+the TTD, configure `forMonotonousTimestamps()` / `maxOutOfOrderness = 0`; per-partition idleness applies in both. The TTD has no partition buffers or head
 ordering either: a record stamped in the future is processed as soon as it is piped, while production holds it behind
 older records (event time follows the other partitions meanwhile). For the same reason the TTD does **not model
 watermark alignment** — `withWatermarkAlignment(...)` holds nothing in a test, so a hold that keeps production waiting

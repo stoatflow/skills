@@ -27,7 +27,8 @@ StatefulSet rollout already gives the guarantee.) Full manifest in
 - **Probes:** readiness `GET /health/ready` (503 throughout restoration and the start-up seed of a new join-result
   store — gates traffic), liveness
   `GET /health/live`, and a `startupProbe` on `/health/ready` with a generous `failureThreshold` (state
-  restoration can take minutes).
+  restoration can take minutes). The broker and Schema Registry checks are readiness-only (an outage never restarts
+  a pod) and run one after the other: the readiness `timeoutSeconds` needs headroom over their timeouts (2 s + 5 s).
 - **State:** a PVC (`volumeClaimTemplates`) mounted at `stoatflow.state.dir` — durable, but **not
   authoritative** (the changelog is the source of truth). It changes restart *speed* (delta restore), not
   correctness.
@@ -49,8 +50,11 @@ StatefulSet rollout already gives the guarantee.) Full manifest in
   refuses to start on RocksDB older than 11.8.0 with an error naming the version found — older libraries lack native
   functions StoatFlow uses, and on 11.1.0–11.5.x closing a read-only database can delete a live store's newest files,
   the look the startup checks take. Nothing is opened;
-  the fix is the dependency: let the StoatFlow BOM manage `org.rocksdb:rocksdbjni` (11.8.1). With Maven a nearer
-  `rocksdbjni` declaration wins over the BOM — `mvn dependency:tree -Dincludes=org.rocksdb` shows which one.
+  the fix is the dependency: let the StoatFlow BOM manage `org.rocksdb:rocksdbjni` (11.8.1). The BOM manages a
+  transitive `rocksdbjni` too. Under Maven a version the app's own build declares or manages, or a BOM imported ahead
+  of StoatFlow's, wins over it (`mvn dependency:tree -Dincludes=org.rocksdb` shows which one); under Gradle the highest
+  version wins unless one is strict or forced (`./gradlew dependencyInsight --dependency rocksdbjni`). The usual
+  one is a `kafka-streams` dependency kept after a port (`rocksdbjni` 10.x): remove it.
 - **Don't flip a KTable's restoration source in place:** turning `ktable.auto-reuse-source-topics` off, or pinning a
   table that restores from its source topic to a changelog, fails the start when the table's local state holds
   source-topic offsets; the switch needs a rebuild (reset the group on the source topic to the earliest offset, delete
@@ -71,9 +75,12 @@ StatefulSet rollout already gives the guarantee.) Full manifest in
   — on by default for a trial — sends anything, to `licensing.stoatflow.io`);
   production, enterprise and trial licences **require** `STOATFLOW_LICENCE_ENVIRONMENT`; declare
   `STOATFLOW_LICENCE_ENVIRONMENT_CLASS` (`production` default, `staging`, `development`, `other`). Every instance
-  registers in the compacted topic `__stoatflow_licence` of the app's own Kafka cluster (heartbeat 30 s;
-  `__stoatflow_licence_history` is created too): grant the principal DESCRIBE, READ, WRITE (+ CREATE,
-  DESCRIBE_CONFIGS) on both, or pre-create them (references/kubernetes-and-ha.md). A start past the licensed count
+  registers in the app's own Kafka cluster: `__stoatflow_licence` (compacted: licences, services seen) and
+  `__stoatflow_licence_instances` (the 30 s heartbeats, kept 1 day; a start reads its last 10 minutes);
+  `__stoatflow_licence_history` is created too. Grant the principal DESCRIBE, READ, WRITE (+ CREATE) on all three and
+  DESCRIBE_CONFIGS on the instances topic, or pre-create them (references/kubernetes-and-ha.md). Every cluster accepts
+  them as StoatFlow creates them, Confluent Cloud included; a registry topic that is NOT compacted WARNs at every start
+  and needs `cleanup.policy=compact`. A start past the licensed count
   is refused (`SERVICE_LIMIT`); a restart of a registered service never is — registered while an instance runs and
   for 7 days after it was last seen, so a graceful or `Recreate` restart over the cap starts too, with as many
   counted HA standbys as it ran (never an extra one) — and a running
@@ -104,6 +111,12 @@ Standbys pre-warm state continuously; on failover the freshest caught-up standby
 EOS producer epoch / the promotion token). `POST /ha/switch` (drains active, promotes peer — `409` unless a
 caught-up standby exists, override `?force=true`). A standby is promotion-eligible while total
 committed-changelog lag ≤ `stoatflow.ha.acceptable-recovery-lag` (default 50000, a **total sum**).
+Its coordination topic is `delete`-policy with a 15-minute retention and `LogAppendTime`, read by time (the last
+13 minutes), so every cluster runs it, Confluent Cloud included. The active holds the token on a 2.5-minute lease:
+unable to reach the topic that long, it stops and a standby takes over. Under ALO an active that cannot confirm it
+still holds the token within `staleness-threshold-ms` **holds its dispatch** (RUNNING, ready, processing nothing;
+`stoatflow_ha_dispatch_held` = 1, `/ha/status` `dispatchHeld`) until it can — alert when that gauge stays 1
+(references/kubernetes-and-ha.md).
 
 A `REPLACE_THREAD` verdict works the same with HA on: a restartable fault is absorbed **in place** and the
 pod keeps the active role — no failover until the restart budget is spent. The pod is `/health/ready`-DOWN
@@ -118,7 +131,8 @@ reference for the full behaviour and the embedded-`:core` caveat.
 - **Goal recipes** (low latency, high throughput, resource saver, blocking I/O, …) with measured trade-offs:
   references/tuning.md → Goal recipes.
 - **Commit cadence self-tunes** between `commit-barrier.min-interval-ms` / `max-interval-ms` — you set the
-  bounds, not the exact interval. `commit-barrier.timeout-ms` is a safety bound, not a cadence knob.
+  bounds, not the exact interval. With fast commits it sits at `min-interval-ms`, so that is the knob for committing
+  less often (with `max-interval-ms` at least as high). `commit-barrier.timeout-ms` is a safety bound, not a cadence knob.
 - **Memory — size the container, not the heap.** The container's memory limit is the one input (RocksDB memory is
   not a YAML choice): the image's entrypoint sizes `-Xmx` through a memory profile (`STOATFLOW_MEMORY_PROFILE` = `balanced`
   default | `state-heavy` | `heap-heavy` | `lean`; or a fixed `STOATFLOW_HEAP_MB`), and the engine gives RocksDB what
@@ -275,6 +289,12 @@ stop dispatch for every source — shorten the punctuator's store part or move t
       timer backend with its changelog on, and the join-result stores' (`<app>-<join>-result-store-changelog`,
       `<app>-<groupBy>-contribution-store-changelog` — see above). Startup
       names any that is missing.
+- [ ] Changelog topics need a setting (`min.insync.replicas`)? Set `stoatflow.changelog.topic-configs`. It applies
+      when a topic is created; existing topics are left as they are and one start-up WARN lists the differences
+      (`DescribeConfigs` on the topics). `stoatflow.changelog.reconcile-topic-configs: true` applies them
+      (`AlterConfigs`), but never a change that could lose records (a shorter retention), nor StoatFlow's own compaction
+      settings over a value set on the topic (unless it conflicts with a compaction lag you configure) — under HA from the first new
+      standby of a rolling deploy, while the old active still runs.
 - [ ] Mirroring changelogs to another cluster? Replicate them **with their record headers** (MirrorMaker 2
       does): the changelog format version is a native header, and a replicator that drops headers makes every
       record read as version 1.
@@ -291,8 +311,10 @@ stop dispatch for every source — shorten the punctuator's store part or move t
 - [ ] Exception + deserialization handlers chosen; DLQ monitored.
 - [ ] Output timestamps within the output topics' `message.timestamp.after.max.ms` (one hour by default since Kafka
   4.0): an output carries its input's event time, and a refused one stops the app on every start (the error names the
-  topic and the config). Raise the limit, or skip such records with a production handler that answers `CONTINUE`
-  (a custom one is asked by default; under `requiresAsyncRouting() == false` none is, and the error says so).
+  topic and the config). Raise the limit, or skip such records with a production handler that answers `RESUME`
+  (a custom one is asked by default; under `requiresAsyncRouting() == false` none is, and the error says so). A dead
+  letter the handler stamps with the refused record's timestamp is refused too and stops the app (no handler is asked
+  about a dead letter's send; the error names the dead-letter topic): build dead letters without a timestamp.
 - [ ] Resources sized (CPU/memory for one process; lane count checked against the load — the default is
   2 per sub-topology up to 11 cores); `-XX:+UseG1GC`. Memory **requests equal to limits**; the state directory not
   on an `emptyDir` with `medium: Memory`.

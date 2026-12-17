@@ -60,7 +60,9 @@ runtime.start();
 Pass the **same** `Configuration` to `StoatFlowRuntime.fromConfig(configuration, topologyBuilder[, configure])`
 (Java: `Consumer<StreamsBuilder>`, `Consumer<Builder>`): StoatFlow binds its own sections from it, and `/config`
 shows the application's bound sections too. `StoatFlowRuntime.fromConfig(topologyBuilder)` loads
-`Configuration.load()` itself.
+`Configuration.load()` itself. Both are shortcuts over `StoatFlowRuntime.builder()`: `.configuration(configuration)`
+(else `Configuration.load()`), the topology as `.topology(builder -> …)` (its builder carries the YAML's
+build-time settings) or `.topology(topology)`, and `.streamsConfigOverrides { … }` for objects and values that must win.
 
 ## Keys
 
@@ -123,7 +125,8 @@ declare it Secret`); Kafka client map entries are exempt.
   `payments-db.max-pool-size: 'ten' is not an Int (env PAYMENTS_DB_MAX_POOL_SIZE)`,
   `llm.providers.primary.base-url: missing (application.yaml:12)`.
 - A key under a bound section that no field reads WARNs with the closest field; `BindOptions(strict = true)` fails
-  the bind instead.
+  the bind instead. `BindOptions(unreadKeyHint = { key -> … })` puts a sentence of your own there (a renamed key's new
+  name), for a variable or a `-D` name too; `null` keeps the closest field.
 
 ## The builder
 
@@ -131,7 +134,9 @@ declare it Secret`); Kafka client map entries are exempt.
 
 - `addFile(path)` (YAML; above the bundled YAML, below the overlays), `addResource(name)` (a classpath YAML)
 - `addSource(source, SourcePrecedence.BELOW_RESOURCES | ABOVE_RESOURCES | ABOVE_FILES)` — a `ConfigSource` of the
-  application's own (Vault, SSM, a database table); variables and `-D` always win over it
+  application's own (Vault, SSM, a database table); variables and `-D` always win over it. Values the code computes
+  at start (a discovered bootstrap address) go here too, keyed by YAML path: at `BELOW_RESOURCES` they are defaults
+  the application's YAML overrides, rather than `streamsConfigOverrides`, which overrides everything
 - `addPlaceholderResolver(prefix, resolver[, sensitive])` — `${prefix:key}`; what it resolves is sensitive (masked)
   unless `sensitive = false`. `env`, `sys` and `secret` are built in.
 - `addConverter(type, converter)`, `section(name)`, `withSecretsDirectory(path)` (instead of `STOATFLOW_SECRETS_DIR`)
@@ -149,9 +154,11 @@ effect at the next start).
 
 ## Processors, plugins, `/config`
 
-- **A processor gets its configuration from the topology code that constructs it.** There is no
-  `ProcessorContext.appConfigs()`: bind the section, then pass the bound object to the processor's constructor in its
-  `ProcessorSupplier` (or capture it in the DSL lambda).
+- **A processor gets a bound section from the topology code that constructs it**: bind the section, then pass the
+  bound object to the processor's constructor in its `ProcessorSupplier` (or capture it in the DSL lambda).
+  `ProcessorContext.appConfigs()` / `appConfigsWithPrefix(prefix)` (also on `FixedKeyProcessorContext` and
+  `StateStoreContext`) hold the settings and the keys of `stoatflow.app-configs` — Kafka Streams' shape — never a
+  custom section: for a processor to read a key by name, put it under `stoatflow.app-configs`.
 - **Runtime plugins** bind their own section from the runtime's configuration:
   `context.configuration().bind<PaymentsDb>("payments-db")` (`PluginContext.configuration()`). A placeholder resolver
   or converter a plugin needs is registered by the application on the `ConfigurationBuilder` it passes to
@@ -159,14 +166,16 @@ effect at the next start).
 - **`/config`** shows StoatFlow's sections and every section bound through the runtime's configuration, masked by
   `Secret` type, by sensitive resolver (under any key, StoatFlow's sections included), and by key name: a key that
   contains `password`, `pwd`, `secret`, `credential`, `token`, `auth`, `api-key`, `private-key` or `access-key`, in any
-  spelling — `privateKeyPem` and `private-key-pem` alike, `oauth-issuer` and `tokenizer` too. Under such a name the whole value is
+  spelling — `privateKeyPem`, `private-key-pem` and `private.key` alike, `oauth-issuer` and `tokenizer` too — or that is one of
+  Kafka's secret settings (`sasl.jaas.config`, `ssl.keystore.key`, …) behind any prefix. Under such a name the whole value is
   masked, a list or a map included, and so is a section of your own named that way (`credentials:`); a URL's
   `user:password@` is stripped. Name a section `identity-provider`, not `auth`, if its settings should stay visible.
 
 ## Tests
 
+`StoatFlowTestDriver.builder().configuration(configuration).topology { builder -> defineTopology(builder) }.build()`, or
 `StoatFlowTestDriver.fromConfig(configuration, topologyBuilder = { builder, config -> … })` (from
-`stoatflow-test-runtime`) runs the topology over a `Configuration` you build, so a test injects variables with no forked
+`stoatflow-test-runtime`), runs the topology over a `Configuration` you build, so a test injects variables with no forked
 JVM. `stoatflow.application-id` defaults to `stoatflow-test` for every configuration the driver binds, as Kafka
 Streams' test driver supplies a missing `application.id`:
 

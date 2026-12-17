@@ -28,6 +28,12 @@ fun buildTopology(builder: StreamsBuilder) {
 StoatFlowRuntime.fromConfig(topologyBuilder = { buildTopology(it) }).start()
 ```
 
+Without the runtime, start it as Kafka Streams does: `StoatFlow(builder.build(), props).start()` (Java
+`new StoatFlow(topology, props)`; also `StreamsConfig`, ± a `KafkaClientSupplier`), for a DSL and a Processor API
+`Topology` alike. Under the runtime the same built `Topology` goes to `StoatFlowRuntime.builder().topology(topology)`.
+Prefer `.topology { builder -> defineTopology(builder) }`: that builder carries the YAML's build-time settings
+(`dsl.store-format`, the store type, `fk-join.*`), which a plain `StreamsBuilder()` does not.
+
 Sources: `builder.stream(topic|collection|Pattern, Consumed?)` → `KStream` (a `Pattern` subscribes every matching topic and picks new ones up within `metadata.max.age.ms`, 30 s default; N patterns OR-combine; a topic two patterns accept is rejected at assignment; StoatFlow does NOT exclude its own changelog/HA/DLQ topics — scope the pattern); `builder.table(...)` → `KTable`
 (always materialized, store `{topic}-store`); `builder.globalTable(...)` → `GlobalKTable`;
 `builder.scheduled(...)` → `KStream` (🆕 no KS equivalent — see `references/processor-api.md`). Sinks:
@@ -98,9 +104,11 @@ stream.mapValues { v -> v.length }.to("output-b")          // branch 2
 - **A store key the processor computes** (a region, a customer id, a fixed `"summary"` — not `record.key()`) is
   written from every lane, since state is global: a `get` then a `put` loses updates. Advise one atomic step —
   `compute` / `merge` / `putIfAbsent` on a key-value or **window** store (`compute(key, windowStart, fn)`), one shared
-  `KeyLockManager` around read and write on a session or versioned store (they have no compound operation). All are
-  atomic **within a commit epoch** only; an exact count under every interleaving needs a re-key onto the computed key
-  and a DSL aggregation (`references/serdes-state-stores.md`).
+  `KeyLockManager` around read and write on a session or versioned store (they have no compound operation).
+  `compute`/`merge` stay atomic across a commit barrier on a key-value or window store a Processor API node writes —
+  their function may then run twice, so no side effects; a lock, and `putIfAbsent`, are exact across one under
+  at-least-once only. An exact result under every interleaving needs a re-key onto the computed key and a DSL
+  aggregation (`references/serdes-state-stores.md`).
 - **A punctuator runs on its own instance** (KSC-160): every Processor API node has a dedicated punctuator
   instance, so a punctuator never sees fields `process()` sets. Never write a punctuator that flushes a buffer
   `process()` filled in a field, or a `process()` that cancels a `Cancellable` kept in a field — both fail silently;

@@ -69,7 +69,7 @@ kept context's too; in `init()`, `close()` and a punctuator both throw `IllegalS
 `FixedKeyRecord` there. Neither exists on Kafka Streams' `FixedKeyProcessorContext`). Metadata/time: `timestamp()`, `headers()`,
 `topic()`/`partition()`/`offset()`, `applicationId()`, `currentWatermarkMs()`, `currentStreamTimeMs()` (KS
 alias for the watermark), `currentSystemTimeMs()` (system clock; the driver's wall clock under the
-`TopologyTestDriver`), `getStateStore(name)`, `isLate()`. `headers()` is the record being processed
+`TopologyTestDriver`), `getStateStore(name)`, `isLate()`, `appConfigs()` / `appConfigsWithPrefix(prefix)`. `headers()` is the record being processed
 — the same instance as `record.headers()`, headers set upstream with `forward(record.withHeaders(...))` included —
 in `onTimer` the timer's headers — those of the record that armed it (*Timer headers* below) — and empty in punctuators
 and `init()`. All five record accessors — `timestamp()`,
@@ -87,8 +87,8 @@ is dropped (one WARN per processor).
 `isLate()` is true only for an **arrival** — a record a topic delivered, or one forwarded from it (an aggregation's or a
 join's update included, judged by the timestamp it is forwarded with), whose timestamp is below the watermark. What a
 timer, a punctuator or a scheduled source produces is never late, nor a window's final result emitted on a watermark
-advance or a `suppress(untilWindowCloses | untilTimeLimit)` result, nor what they forward: below the watermark by
-construction. An `untilBarrier()` flush is judged against the watermark its update arrived under (`emit.mode =
+advance or a `suppress(untilWindowCloses | untilTimeLimit)` result, nor what they forward: they are results, not
+arrivals. An `untilBarrier()` flush is judged against the watermark its update arrived under (`emit.mode =
 on-barrier` leaves `isLate()` unchanged, a downstream re-stamp included). False in timer and punctuator callbacks.
 
 **Timestamps: any `Long` but `Long.MIN_VALUE`.** Negative times are valid event times (windows, joins, timers,
@@ -119,10 +119,15 @@ routed to `processing.exception.handler`). Two ways to connect one, and they uni
 Processor-API route: `topology.addStateStore(builder, "node")` or
 `topology.connectProcessorAndStateStores("node", "my-store")` — either order relative to `addProcessor`.
 
+A Processor API `Topology` (`new Topology()` + `addSource` / `addProcessor` / `addStateStore` / `addSink`) starts like
+any other: `new StoatFlow(topology, props)`, `StoatFlowRuntime.builder().topology(topology)`, or
+`new TopologyTestDriver(topology)` in a test. Each instance takes its own copy of the processors and stores.
+
 Exempt, no declaration needed: **global** stores (`addGlobalStore`, `globalTable`) — also returned
 **read-only** to an ordinary processor, for every store family (plain, timestamped, versioned,
 headers-aware) and without changing the store's declared type — and **read-only** stores
-(`addReadOnlyStateStore`). Declaring a global store opts into write access (a StoatFlow extension).
+(`addReadOnlyStateStore`), handed out read-only the same way. Declaring either opts into write access (a StoatFlow
+extension).
 The processor-less `addGlobalStore(builder, topic, consumed)` / `addReadOnlyStateStore(builder, topic, consumed)`
 (StoatFlow conveniences) write in the store's shape: a timestamped builder holds `ValueAndTimestamp(value, record ts)`.
 
@@ -150,6 +155,23 @@ write it, or from another sub-topology than its writer — gets `stoatflow.topol
 doing the same is refused (`KSC-126`, `references/windowing-joins.md`), as is a DSL node reading one on the punctuation
 lane (behind a LEFT/OUTER stream-stream join) while record lanes write it; a store only the punctuation lane writes and
 reads (the table an `OnWindowClose` aggregation feeds) is fine.
+
+**Application configuration (`appConfigs()`):** `appConfigs()` on `ProcessorContext`, `FixedKeyProcessorContext` and
+`StateStoreContext` returns Kafka Streams' shape — every setting (a Kafka Streams key with KS's parsed type: `Long`,
+`Integer`, `Boolean`, `Class`, `List`; a `stoatflow.*` key as written) plus the keys of `stoatflow.app-configs` (and
+any custom `Properties` key) as written; a fresh mutable copy per call, secrets unmasked. `appConfigsWithPrefix(p)`
+returns the keys under `p`, prefix stripped. Read them in `init()`: put a processor's own settings under
+`stoatflow.app-configs` (YAML map, `Properties` `stoatflow.app-configs.<key>`, `Builder.appConfigs(map)`), e.g.
+`context.appConfigsWithPrefix("enrich.")`. From YAML every `app-configs` value is a string (a `500` included); from `Builder.appConfigs(map)` or `Properties` it is what was passed — so parse through `toString()`. A serde a
+processor builds itself can be configured with `serde.configure(context.appConfigs(), false)`. A hand-written
+`StateStoreContext` (a test double) inherits throwing defaults for both. A bound custom section is never in it — pass
+that through the processor's constructor.
+
+**A store class of your own (`StateStore`):** implement every member, `persistent()` included — abstract, as in Kafka
+Streams: `true` when the store keeps its data on local disk. StoatFlow's RocksDB stores answer `true`, its in-memory
+stores and `lruMap` `false`; nothing in StoatFlow reads it. The other members are not Kafka Streams': `name` is a
+property (`getName()` from Java), `init(context)` takes no root store and the context has no `register()`, `flush()`
+has no default, and there is no `commit(offsets)`, `query` or `getPosition`.
 
 ## Event time on a Processor API source (🆕 `addSource(WatermarkStrategy, …)`)
 
@@ -208,8 +230,8 @@ keep their order. A punctuator works on shared state only alone, at a commit bar
 **How a punctuator runs.** Each Processor API node's punctuators run on a thread of their own: one processor's
 punctuators one after another, **different processors' in parallel**, concurrently with the record lanes. A run's
 **free part** — everything before its first access to a connected store, its timer service or a `KeyLockManager`
-lock (external calls, computing, logging, global/read-only store reads, forwards) — pauses nothing. From that first
-access the run's **shared part** waits for the next commit barrier (one is created at once if none is due) and runs
+lock, or its first write to a global/read-only store (external calls, computing, logging, global/read-only store reads,
+forwards) — pauses nothing. From that first access the run's **shared part** waits for the next commit barrier (one is created at once if none is due) and runs
 there as **exclusive work**: the sub-topology's record lanes stop at the barrier, the run continues alone, its forwards
 go downstream, then the lanes continue. A run that touched no state but forwards into its own sub-topology (anything
 before the next boundary, a sink included) takes a short exclusive window for the hand-off; forwards that only cross a
@@ -228,12 +250,16 @@ Advice to give:
   read-then-write inside the shared part builds on the newest value; a blind write computed from earlier data (a field,
   an external call, a free-part global read) replaces what a lane wrote earlier in the commit. To keep a newer value,
   compare the stored `ValueAndTimestamp`, use a versioned store, or use a timer.
-- **Global and read-only stores never pause it**; in the free part they read committed data under `exactly_once` (up
-  to one commit behind a lane), in the shared part as the lanes do.
+- **Reading a global or read-only store never pauses it**; in the free part it reads committed data under
+  `exactly_once` (up to one commit behind a lane), in the shared part as the lanes do. **A write to one** (a global
+  store the node declares, which it gets writable; a read-only store) starts the shared part like a connected store's
+  access and commits with that barrier. Read-modify-write with `compute`/`merge`/`putIfAbsent`, which take the shared
+  part before they read — never a free-part `get`, then a `put`. Only the punctuator's own sub-topology pauses: the
+  store's updater and other sub-topologies' writers keep running, so use those operations on a key they also write.
 - **Locks:** `KeyLockManager.withLock(s)` in a punctuator waits for the exclusive work first, then locks (uncontended).
   For any **other** lock, semaphore or pooled resource shared with `process()`: never hold it across the punctuator's
-  first store, timer or `KeyLockManager` access — a lane blocked on it never reaches the barrier, and the commit-stall
-  watchdog stops the app.
+  first store, timer or `KeyLockManager` access, or its first write to a global or read-only store — a lane blocked on
+  it never reaches the barrier, and the commit-stall watchdog stops the app.
 - **Graceful close** serves the runs in flight within the final commit's time limit; a run cut off commits nothing and
   fires again after the restart.
 - **Long or per-key time-driven work belongs in a timer** (`onTimer` fires on the key's lane, timers of different keys
@@ -339,12 +365,19 @@ default), the on-disk backends also keep them locally. A timer key must not be `
 `register*`/`delete*` throw `IllegalArgumentException("Timer key must not be null")`; a timer timestamp may be any
 `Long` but `Long.MIN_VALUE`, negative included (`register*` throws `IllegalArgumentException` on `MIN`).
 Re-registering from `onTimer` via `context.timerService()` works in event and processing time. An `onTimer` throw, or a key that fails to deserialize at
-fire time, goes to `processing.exception.handler` (source topic `__timer`; the handler's record key is the decoded key,
-or the raw key bytes if decoding failed, and its headers are the timer's — with raw key bytes, plus what the key
-serializer wrote, so a header-mode key stays decodable): CONTINUE writes its dead letters and drops the timer; FAIL (or a throwing
+fire time, goes to `processing.exception.handler` (label `__timer` on `ProcessingContext.sourceTopic`, `topic()` is
+`null`; the handler's record key is the decoded key, or the raw key bytes if decoding failed, and its headers are the
+timer's — with raw key bytes, plus what the key serializer wrote, so a header-mode key stays decodable): RESUME writes its dead letters and drops the timer; FAIL (or a throwing
 handler, or a DLQ send that fails) stops the instance and keeps the timer, which fires again after restart — on every
 timer backend with its changelog on (default), and on `HYBRID` / `PERSISTENT` from local state with it off. Punctuator failures are routed
-the same way (`__punctuator`, no headers).
+the same way (label `__punctuator`, a `null` record, no headers), after the records the punctuator forwarded before the
+throw have gone downstream (Kafka Streams parity): on RESUME they commit with its store writes — a drain loop (forward, delete, throw
+on entry 3) emits entries 1–2 and keeps 3. On FAIL under exactly-once nothing of the run commits; under at-least-once
+the records may already be on their topics and the run repeats after the restart (possible duplicates, as in Kafka
+Streams). A forward that fails downstream is
+the failure routed (the punctuator's own suppressed on it). A FAIL reaches the uncaught-exception handler as a
+`StreamsException` naming the processor, the callback's exception as its cause; an `Error` stops the app and keeps
+nothing of the run.
 Timer key serde: the key serde declared for the processor's key — upstream (`Consumed`/`Grouped`/`Repartitioned`) or
 downstream before any key change (`Repartitioned`/`Produced`) — else `default.key.serde`. With nothing declared on the
 records' path, an upstream DSL store's key serde counts (`groupBy(…).count(Materialized.withKeySerde(X)).toStream()` → X,
@@ -443,13 +476,13 @@ abandonment, debounce). Prefer it over keeping a `lastSeen` value in a store plu
   `deleteAllNamedTimers(key)` — every name of the key, both domains; unnamed timers stay.
 - `namedTimer(key, name): NamedTimer?` — `timeNotion()` (`TimeNotion.EVENT_TIME` / `PROCESSING_TIME`) and
   `timestamp()` from Java; `null` when none.
-- In `onTimer`: `context.timerName()`. The fired timer is removed when `onTimer` returns normally (a failure: see the CONTINUE/FAIL rule below); inside that call
+- In `onTimer`: `context.timerName()`. The fired timer is removed when `onTimer` returns normally (a failure: see the RESUME/FAIL rule below); inside that call
   `namedTimer(key, name)` already returns `null` for it (through either `timerService()`) until the call registers it
   again — `if (timers.namedTimer(key, name) == null) timers.registerEventTimeTimer(key, name, next)` re-arms.
 - Same rules as unnamed: domain gated by `declaredTimerTypes()` (`IllegalStateException`; deletes and the query are
   not gated), non-null key, any timestamp but `Long.MIN_VALUE`. Name: non-empty, ≤ 255 UTF-8 bytes, else
   `IllegalArgumentException`; a `null` name from Java throws `NullPointerException` (Kotlin's parameter
-  check — Kafka Streams' own APIs' convention for a `null` argument; Kafka Streams has no named timers). CONTINUE removes a failed named timer; FAIL keeps it (name and time) for the restart, as an
+  check — Kafka Streams' own APIs' convention for a `null` argument; Kafka Streams has no named timers). RESUME removes a failed named timer; FAIL keeps it (name and time) for the restart, as an
   unnamed timer.
 - Named and unnamed timers coexist: same key + timestamp + domain → two timers, both fire.
 - **Key first:** with `K = String`, `registerEventTimeTimer("abandon", cartId, ts)` compiles and arms a timer for KEY
@@ -503,10 +536,10 @@ One configured `ProcessorWrapper` decorates **every** node of the topology — D
 nodes — at topology-compile time. The surface is the KS one: `wrapProcessorSupplier(name, supplier)` /
 `wrapFixedKeyProcessorSupplier(name, supplier)`, the markers `WrappedProcessorSupplier` /
 `WrappedFixedKeyProcessorSupplier`, the statics `ProcessorWrapper.asWrapped(...)` / `.asWrappedFixedKey(...)`,
-and a `configure(Map)` default invoked once at instantiation. Default `NoOpProcessorWrapper` (pass-through).
+and a `configure(Map)` default — set by class name, the wrapper is configured once, when the config is built, with the settings and `stoatflow.app-configs` (also through the `StreamsConfig.Builder`); an instance passed in code is used as is. Default `NoOpProcessorWrapper` (pass-through).
 
 Wire it the KS way (portable) — `new StreamsBuilder(new TopologyConfig(config))` / `new Topology(topologyConfig)`
-— or just set `processor.wrapper.class` on the runtime config: **StoatFlow honours that too** (KS silently
+— or just set `processor.wrapper.class` (YAML `stoatflow.processor-wrapper-class`) on the runtime config: **StoatFlow honours that too** (KS silently
 ignores it as "too late"). `TopologyConfig` wins on conflict, with a WARN.
 
 What a wrapper can do, by node kind:
@@ -523,8 +556,7 @@ punctuator instance), so decorator instance fields are lane-scoped — put cross
 wrapper object; **node names are StoatFlow's** (`mapValues-0`, `process-0`, your `Named`), not KS's
 `KSTREAM-…-0000000001`, so a ported name-matching wrapper compiles and matches nothing; and **a decorator must never
 forward from `process()` of an emit-final node** — an `OnWindowClose` windowed / sliding / session / cogroup
-aggregation, an `untilWindowCloses` suppress, a strict `untilTimeLimit` suppress. Those nodes emit only when a window
-closes or a suppression ends; the first such forward fails with an error naming the wrapper and the node, never offered
+aggregation, an `untilWindowCloses` suppress. Those nodes emit only when a window closes; the first such forward fails with an error naming the wrapper and the node, never offered
 to the processing handler, and the app stops (KSC-161; Kafka Streams allows it). Decorating, observing and timing them
 is fine. The node count: **a PK table-table join built without `Materialized` has one node more than in KS** —
 `<join name>-result`, behind its merge, forwarding the result unchanged (or writing it to `<join name>-result-store`

@@ -4,7 +4,7 @@ applyTo: "**/*.{kt,java}"
 
 # StoatFlow — rules for AI coding assistants
 
-> **Targets StoatFlow 1.0.0-rc.9 (Kafka Streams 4.4 API surface).** Pre-GA — pin the matching
+> **Targets StoatFlow 1.0.0-rc.10 (Kafka Streams 4.4 API surface).** Pre-GA — pin the matching
 > release of this file if your StoatFlow version differs.
 
 StoatFlow is a JVM stream-processing library that is **source-compatible with Kafka Streams 4.4 via an
@@ -52,18 +52,22 @@ Mis-routed by the blind swap (fix by hand / the OpenRewrite recipe fixes them): 
 3. **`TaskId` is always `0_0`** (`TaskId.SINGLE`) — single-instance; don't branch on it. *(D6)*
 4. **Scale with lanes, not replicas** — `withNumberOfLanes` (Consumed/Grouped/Repartitioned) + config;
    HA standby for availability.
-5. **Application entry point:** `StoatFlow.fromBuilder(new StreamsConfig(props), builder)` — pass the
-   **builder**, not the topology. `@JvmStatic`. *(KSC-86)*
-6. **Exception handlers:** `ProcessingExceptionHandler.handle(...)` takes a `processor.Record<*,*>` (not
-   separate key/value); production serialization errors fold into `handle(...)` (branch on
-   `(context as ProductionContext).failedOn`). *(KSC-01)*
+5. **Application entry point:** `new KafkaStreams(topology, props)` → `new StoatFlow(topology, props)` — Kafka
+   Streams' four constructors (`Properties` or `StreamsConfig`, ± `KafkaClientSupplier`), the import swap only, for a
+   DSL and a Processor API topology alike. The three `Time` forms are not offered: drop the `Time`. *(KSC-86)*
+6. **Exception handlers:** Kafka Streams 4.4's shape (`handleError` → nested `Response`, plus the deprecated
+   `handle(...)`), so Java handlers port by the import swap. `Response.fail(deadLetters)` does not write them —
+   `resume(deadLetters)` does. *(KSC-01, KSC-171)*
 7. **`StreamPartitioner`** lives in `io.stoatflow.core.topology`; multicast on `repartition()` **throws**
    (single-instance) — multicast only on sinks. KS 4.4 shape: override the 5-arg `partitions(..., headers, n)` in a
    class to route by headers; keys are serialized with the record's headers, as KS does at sinks (KIP-1321). *(KSC-34, KSC-103)*
-8. **`suppress(untilTimeLimit)` releases on the watermark**, not the task's stream time — every update is buffered,
-   a key leaves `limit` after its first one; `Duration.ZERO` emits on the next watermark advance. *(KSC-119)*
+8. **`suppress(untilTimeLimit)` releases a key on its own update past `limit`**, as in KS (`Duration.ZERO` emits every
+   update at once); a key with no further update leaves when the **watermark** passes its limit, not on the
+   suppress's stream time. The `TopologyTestDriver` follows the same rule on its own watermark. *(KSC-119)*
 9. **`TopologyTestDriver` enforces serdes** at the source/sink boundary and **commits per `pipeInput`**
-   (caching aggregations emit every intermediate) — configure serdes; expect per-pipe emissions.
+   (caching aggregations emit every intermediate) — configure serdes; expect per-pipe emissions. Its watermark is
+   the engine's — the **minimum** over the topics piped — so a window closes only once every input passes it: pipe
+   the lagging input too or call `advanceWatermark`. *(KSC-71)*
    *(KSC-62/63/71)*
 10. **`Stores.*` require-guard:** `Materialized.as` / `StreamJoined` accept only `Stores.*` suppliers — every
     one, timestamped and headers-aware included (hand-rolled `*BytesStoreSupplier` throws); a supplier of another store
@@ -126,9 +130,9 @@ dependencyResolutionManagement {
 }
 // build.gradle.kts
 dependencies {
-  implementation("io.stoatflow:stoatflow-runtime:1.0.0-rc.9")   // batteries-included (pulls -core)
-  // implementation("io.stoatflow:stoatflow-core:1.0.0-rc.9")   // DSL/engine only
-  // testImplementation("io.stoatflow:stoatflow-test-utils:1.0.0-rc.9")
+  implementation("io.stoatflow:stoatflow-runtime:1.0.0-rc.10")   // batteries-included (pulls -core)
+  // implementation("io.stoatflow:stoatflow-core:1.0.0-rc.10")   // DSL/engine only
+  // testImplementation("io.stoatflow:stoatflow-test-utils:1.0.0-rc.10")
 }
 ```
 
